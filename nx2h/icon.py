@@ -100,9 +100,15 @@ def cached(title: str):
     return None
 
 
+def local_cached(title: str):
+    """The icon extracted from the game's own files (not the online fallback)."""
+    p = ICONS / f"{title.upper()}.jpg"
+    return p if p.is_file() else None
+
+
 TINFOIL = "https://tinfoil.media/ti/{title}/256/256/"   # the eShop icon by title ID, as many Switch tools show it
 TITLEDB = "https://raw.githubusercontent.com/blawar/titledb/master/{region}.json"   # the community title database
-REGIONS = ("HK.zh", "US.en")   # Chinese names and icons first, then the US list (it has some titles HK lacks)
+REGIONS = ("CN.zh", "HK.zh", "US.en")   # Simplified Chinese first, then HK (Traditional Chinese), then US
 INDEX = ICONS.parent / "titledb-index.json"   # {title id: [name, icon URL]}, what the app keeps of the lists
 UA = {"User-Agent": "nx2h-icon-fetch"}
 # the game's square key art on Nintendo's own Asian site, for games tinfoil and titledb do not list (Switch 2 titles):
@@ -211,10 +217,13 @@ def sources(items: list) -> list:
 
 def extract(title: str, items: list, keys_dir, online: bool = True) -> bool:
     """The game's icon into the app's data folder: from its own files (a NUP's meta block; a card's or NSP / NSZ's
-    control data, with prod.keys), else, online, its eShop icon by title ID. True when there is one afterwards."""
-    if cached(title):
+    control data, with prod.keys), else, online, its eShop icon by title ID. True when there is one afterwards.
+    A game-file icon (Simplified Chinese first) replaces an older online fallback when keys or a NUP are available."""
+    if local_cached(title):
         return True
     if from_files(title, items, keys_dir):
+        return True
+    if cached(title):
         return True
     return online and fetch_online(title)
 
@@ -274,8 +283,11 @@ def forget_tried() -> None:
 
 def extract_later(title: str, items: list, keys_dir) -> bool:
     """Start extracting in the background (once at a time per game); True while it runs."""
-    if cached(title):
+    if local_cached(title):
         return False
+    if cached(title) and not ((keys_dir and (Path(keys_dir) / "prod.keys").is_file())
+                              or any(it.kind == "nup" for it in items)):
+        return False   # keep the online fallback when the files cannot yield a better icon this run
     with _lock:   # a game whose files were tried already this run and gave nothing: not again
         if title in _tried:
             return False

@@ -3,6 +3,10 @@
 /logs/
 /prepared/
 /artifacts/
+# NX2Harmony's own Windows build output and per-PC app data (caches, icons, local settings)
+/_internal/
+/data/
+/NX2Harmony.exe
 nx2h.local.json*
 *.keys
 *.keys.*
@@ -74,6 +78,9 @@ venv/
 /backends/nxnative/
 # NX2's patches to the backends: they quote the projects' original lines (backends/README.md)
 /backends/patches/
+# game art used for local icons only: the repository carries neutral placeholder icons
+/backends/BOTW/logo.png
+
 # a build's stand-in for Tears of the Kingdom's vector icon (put back after the build); a patch's leftovers
 /backends/NativeGames-harmonyos/AppScope/resources/base/media/app_icon.png
 *.rej

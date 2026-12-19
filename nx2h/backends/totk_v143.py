@@ -23,17 +23,20 @@
            folder (its first start does, and every 开始游戏 with 画面比例 全面屏), else left for a later build"""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
 import time
 from pathlib import Path
 
+from .. import buildids
 from .. import config
 from .. import mirrors
 from .. import proc
 from . import za_202
-from .common import BaseBackend, have_docker
+from .common import BaseBackend, docker_path, have_docker
 
 STEPS = [("extract", "解开 1.4.3 更新"), ("merge", "合并本体和更新的 RomFS"), ("patches", "RomFS 补丁文件"),
          ("fonts", "系统字体"), ("xlate", "着色器翻译器"), ("rewrite", "改写游戏代码"), ("guest", "客体数据"),
@@ -72,6 +75,7 @@ class Backend(BaseBackend):
     name = "塞尔达传说 王国之泪"
     version = "1.4.3"
     update = "v720896"
+    MAIN_BUILD_ID = "277178b7dba1b6d4949a84778d4abc58"   # exefs/main of 1.4.3 / v720896
     slug = "totk"
     log_name = "totk"
     screen = None   # (width, height) from nx2h build --screen; without it the phone is asked
@@ -115,15 +119,31 @@ class Backend(BaseBackend):
     BASE_KINDS = ("xci", "nsp", "xcz", "nsz")
 
     def pick_inputs(self, items) -> tuple:
+        # an already unpacked 1.4.3 folder (exefs/ + merged romfs/index.json + romfs.bin, as the runtime keeps it)
+        # avoids the containers, the update NSZ and the 17 GB merge; prefer it when the library has one.
+        dirs = [it for it in items if it.kind == "dir" and it.base_title == self.title_id]
+        if dirs:
+            folder = dirs[0].path
+            problems = []
+            romfs = folder / "romfs"
+            if not (folder / "exefs" / "main").is_file():
+                problems.append(f"{folder}\\exefs 里没有 main")
+            if not (romfs / "index.json").is_file() or not (romfs / "romfs.bin").is_file():
+                problems.append(f"{folder}\\romfs 里需要 index.json 和 romfs.bin（已合并的 1.4.3 RomFS）")
+            got = buildids.main_build_id(folder / "exefs")
+            if got and got != self.MAIN_BUILD_ID:
+                problems.append(f"exefs/main 的构建 ID 是 {got}，不是 1.4.3 的 {self.MAIN_BUILD_ID}")
+            return {"dir": folder}, problems
         base = sorted((it for it in items if it.kind in self.BASE_KINDS and any(r == "base" for _, _, r in it.titles)),
                       key=lambda it: self.BASE_KINDS.index(it.kind))
         base = [it.path for it in base]
         upd = [it.path for it in items if it.kind == "nsz" and any(r == "update" and v == self.update for _, v, r in it.titles)]
         problems = []
         if not base:
-            problems.append("缺本体（卡带 .xci，或 eShop 版 .nsp / .nsz）")
+            problems.append("缺本体（卡带 .xci，或 eShop 版 .nsp / .nsz / .xcz，"
+                            "或已解包的 1.4.3 目录：exefs/ + romfs/{index.json,romfs.bin}）")
         if not upd:
-            problems.append(f"缺 1.4.3 更新 .nsz（[{self.title_id[:13]}800][{self.update}]）")
+            problems.append(f"缺 1.4.3 更新 .nsz（[{self.title_id[:13]}800][{self.update}]）；已解包目录不需要更新文件")
         return {"base": base[0] if base else None, "update": upd[0] if upd else None}, problems
 
     def needs_inputs(self) -> bool:
@@ -316,9 +336,99 @@ class Backend(BaseBackend):
                     "或在游戏文件夹里放一张你自己卡带的 .xci 镜像，再构建")
         return False
 
+    def _adopt_unpacked(self, folder: Path) -> bool:
+        """Take an already unpacked 1.4.3 folder into prepared/totk-v143/extracted/v143: the module hashes and the
+        merged RomFS index/image are verified against expected-v1.4.3.json first; the ELF inventory is made in the
+        same container as the extract step; shared-fonts/ is copied when the folder carries it. The source folder
+        is left untouched (on another drive the 17 GB RomFS image is copied with progress)."""
+        folder = Path(folder)
+        v = self.prep / "totk-v143" / "extracted" / "v143"
+        exefs, romfs = folder / "exefs", folder / "romfs"
+        self.ev.say(f"    采用已解包的 1.4.3 目录：{folder}")
+        try:
+            exp = json.loads((self.upstream() / "games/totk/assets/expected-v1.4.3.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            self.ev.red(f"读不了参考仓库的 expected-v1.4.3.json：{e}")
+            return False
+        got_main = buildids.main_build_id(exefs)
+        if got_main != self.MAIN_BUILD_ID:
+            self.ev.red(f"exefs/main 的构建 ID 是 {got_main or '（读不出）'}，不是 1.4.3 的 {self.MAIN_BUILD_ID}")
+            return False
+        for name, want in exp["exefs_sha256"].items():
+            p = exefs / name
+            if not p.is_file():
+                self.ev.red(f"解包目录缺 exefs/{name}")
+                return False
+            got = hashlib.sha256(p.read_bytes()).hexdigest()
+            if got != want:
+                self.ev.red(f"exefs/{name} 的 SHA-256 不是 1.4.3 的（{got[:16]}…），拒绝按错误的代码模块准备")
+                return False
+        idx_path, bin_path = romfs / "index.json", romfs / "romfs.bin"
+        if not idx_path.is_file() or not bin_path.is_file():
+            self.ev.red(f"{folder} 不是完整的解包目录：需要 romfs/index.json 和 romfs/romfs.bin")
+            return False
+        try:
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            self.ev.red(f"读不了 {idx_path}：{e}")
+            return False
+        if idx.get("status") != "pass":
+            self.ev.red(f"{idx_path} 的 status 不是 pass：这份 RomFS 没有通过完整性检查")
+            return False
+        if bin_path.stat().st_size != exp["romfs"]["size"] or idx.get("romfs_size") != exp["romfs"]["size"] \
+                or idx.get("romfs_sha256") != exp["romfs"]["sha256"]:
+            self.ev.red("解包目录里的 RomFS 不是 1.4.3 的合并结果（大小或 SHA-256 不符）")
+            return False
+        dst_exefs, dst_romfs = v / "exefs", v / "romfs"
+        dst_exefs.mkdir(parents=True, exist_ok=True)
+        for p in sorted(exefs.iterdir()):
+            if p.is_file():
+                dst = dst_exefs / p.name
+                if not (dst.is_file() and dst.stat().st_size == p.stat().st_size
+                        and dst.read_bytes() == p.read_bytes()):
+                    shutil.copy2(p, dst)
+        dst_romfs.mkdir(parents=True, exist_ok=True)
+        if not (dst_romfs / "index.json").is_file():
+            shutil.copy2(idx_path, dst_romfs / "index.json")
+        if not (dst_romfs / "romfs.bin").is_file() or not self._same(bin_path, dst_romfs / "romfs.bin"):
+            self.ev.say(f"    复制 RomFS（{bin_path.stat().st_size / 2**30:.1f} GB，来自解包目录）")
+            self._copy(bin_path, dst_romfs / "romfs.bin")
+        # the runtime's shared-fonts/ has the same manifest format the guest step reads (0-standard.bfttf, ...)
+        src_fonts = folder / "shared-fonts"
+        if (src_fonts / "manifest.json").is_file() and not (self.fonts / "manifest.json").is_file():
+            self.fonts.mkdir(parents=True, exist_ok=True)
+            for p in sorted(src_fonts.iterdir()):
+                if p.is_file():
+                    shutil.copy2(p, self.fonts / p.name)
+            self.ev.say("    已带上解包目录里的系统字体")
+        if (not (v / "elf").is_dir()) or not any((v / "elf").iterdir()):
+            if not self._ensure_base("python:3.14"):
+                return False
+            cmd = ("[ -x /venv/bin/python ] || python3 -m venv /venv; "
+                   "/venv/bin/python -c 'import lz4.block' 2>/dev/null || /venv/bin/pip install -q lz4==4.4.5; "
+                   "cd /android/games/totk && /venv/bin/python scripts/prepare_modules.py "
+                   "/work/extracted/v143/exefs --output /work/extracted/v143/elf")
+            code, _ = self._run("adopt-elf", ["docker", "run", "--rm",
+                                              "-v", f"{docker_path(self.prep / 'totk-v143')}:/work",
+                                              "-v", f"{docker_path(self.upstream())}:/android:ro",
+                                              "-v", "totk-venv:/venv",
+                                              "python:3.14", "sh", "-c", cmd])
+            if code:
+                return False
+        ok = ((v / "exefs/main").is_file() and (v / "elf").is_dir() and any((v / "elf").iterdir())
+              and (v / "romfs/index.json").is_file() and (v / "romfs/romfs.bin").is_file())
+        if not ok:
+            self.ev.red("采用解包目录后，prepared/totk-v143/extracted/v143 仍不完整")
+        return ok
+
     def prepare(self, inputs: dict, keys, library: list) -> bool:
         if not self.upstream_ready():
             return False
+        if inputs.get("dir"):
+            st = state(self.root)
+            if not (st["extract"] and st["merge"]):
+                if not self._adopt_unpacked(Path(inputs["dir"])):
+                    return False
         if not self._fonts_reachable(inputs, keys, library):
             return False
         script = self.root / "native-harmonyos" / "prepare_v143.py"

@@ -717,7 +717,7 @@ class MainWindow(QMainWindow):
         self.flow = FlowLayout()
         grid.setLayout(self.flow)
         v.addWidget(grid)
-        self.empty = label("选择放游戏文件的文件夹后，会扫描里面所有子文件夹的 .nsp / .nsz / .xci / .xcz / .nup，一个文件夹里可以放多个游戏。", "muted", True)
+        self.empty = label("选择放游戏文件的文件夹后，会递归扫描里面所有内容：.nsp / .nsz / .xci / .xcz / .nup 容器，以及已解包的目录（里面有 exefs/ 和 romfs/）。一个文件夹里可以放多个游戏。", "muted", True)
         v.addWidget(self.empty)
         v.addStretch(1)
         self.pages["library"] = sc
@@ -735,7 +735,7 @@ class MainWindow(QMainWindow):
 
     def choose(self, kind):
         start = config.local().get(kind, "") or str(Path.home())
-        title = "选择放游戏文件的文件夹（里面的子文件夹都会扫描，可以放多个游戏）" if kind == "library" else "选择 prod.keys 所在的文件夹（你自己的 Switch 导出的）"
+        title = "选择放游戏文件的文件夹（递归扫描 NSP / NSZ / XCI / XCZ / NUP 和已解包目录，可以放多个游戏）" if kind == "library" else "选择 prod.keys 所在的文件夹（你自己的 Switch 导出的）"
         d = QFileDialog.getExistingDirectory(self, title, start)
         if not d:
             return
@@ -802,7 +802,7 @@ class MainWindow(QMainWindow):
         self.hero_web.setVisible(bool(g and not g.get("icon") and not g.get("icon_pending")))
         if not g:
             note = ("先点下面「游戏文件夹」的「更换…」，选放游戏文件的文件夹" if not config.local().get("library")
-                    else "这个文件夹里没找到游戏文件（.nsp / .nsz / .xci / .xcz / .nup）")
+                    else "这个文件夹里没找到可识别的游戏（.nsp / .nsz / .xci / .xcz / .nup，或含 exefs/ 与 romfs/ 的已解包目录）")
         elif g["buildable"]:
             note = "游戏数据已准备好，构建只需重新打包" if g["prepared"] else "首次构建需要较长时间（解包游戏、改写代码、翻译着色器）"
             if g["status"] == "优化中":

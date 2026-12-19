@@ -4,6 +4,8 @@ name's [title id][vN] tags.
 - .nsp / .nsz: a PFS0 whose file names are plain; a ticket's name is its rights ID, whose first 16 digits are the title
 - .xci / .xcz: a card image ("HEAD" at 0x100); its titles are encrypted, so the name tags say which game and version
 - .nup: a Switch 2 package ("NUP\\x01"), parts listed in its table of contents with title, version and type
+- a folder already unpacked (exefs/ + romfs/): recognised by the build id of its exefs/main (buildids.py), since the
+  folder name carries no title id and there is no container left to read one from
 
 The backend verifies the code modules' hashes later, so a wrong guess here stops there, before anything is built."""
 from __future__ import annotations
@@ -14,6 +16,7 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import buildids
 from . import config
 
 EXTS = {".nsp", ".nsz", ".xci", ".xcz", ".nup"}
@@ -24,7 +27,7 @@ TAG_VERSION = re.compile(r"\[v(\d+)\]")
 @dataclass
 class Item:
     path: Path
-    kind: str                 # nsp, nsz, xci, xcz, nup
+    kind: str                 # nsp, nsz, xci, xcz, nup, dir
     titles: list = field(default_factory=list)   # [(title id, version or None, role)], role base / update / dlc
     note: str = ""
 
@@ -114,6 +117,25 @@ def identify(path: Path) -> Item:
     return item
 
 
+def identify_folder(folder: Path) -> Item:
+    """An already unpacked game folder (exefs/ + romfs/) as an item, recognised by exefs/main's build id.
+
+    Nothing here reads the game: only the 0x60-byte NSO header of main. A folder whose build id is not in
+    buildids.MAIN_BUILD_IDS gets no title, so its backend is never offered it (a guess would build against the wrong
+    patch offsets), and the note says which id was found instead."""
+    item = Item(folder, "dir")
+    hit = buildids.identify(folder / "exefs")
+    if hit:
+        title, version, _name = hit
+        item.titles = [(title, version, "base")]
+        item.note = "已解包的游戏目录"
+    else:
+        bid = buildids.main_build_id(folder / "exefs")
+        item.note = ("已解包的目录，但 exefs/main 的构建 ID 不在已知表里"
+                     + (f"（{bid}）" if bid else "（读不出 exefs/main 的 NSO 头）"))
+    return item
+
+
 # Folders the walk does not enter: hidden and system ones, version control, and the hard-linked copies the backends
 # stage (prepared/nx2h-stage, .nx2h-stage), so a game is not listed twice. This app's own folders: _excluded().
 SKIP = {"$recycle.bin", "system volume information", "windows", "program files", "program files (x86)", "programdata",
@@ -150,7 +172,8 @@ def _excluded() -> tuple:
 def find(folders) -> list:
     """The game files in the chosen folders and all their subfolders, in path order. A file reached by two paths (a
     hard link) counts once. A chosen folder that holds this app is walked, but not the app's own folders in it
-    (_excluded)."""
+    (_excluded). A folder that is itself an unpacked game (exefs/ + romfs/) is one item and is not walked into: its
+    41,000 RomFS files are not games, and the walk would take minutes over them."""
     found, seen = [], set()
     ex_paths, ex_ids, ex_names = _excluded()
 
@@ -165,13 +188,16 @@ def find(folders) -> list:
             return False
         return bool(st.st_ino) and (st.st_dev, st.st_ino) in ex_ids
 
-    def add(path: Path, st) -> None:
-        key = (st.st_dev, st.st_ino) if st.st_ino else str(path).lower()
+    def add(item: Item, st) -> None:
+        key = (st.st_dev, st.st_ino) if st.st_ino else str(item.path).lower()
         if key not in seen:
             seen.add(key)
-            found.append(path)
+            found.append(item)
 
-    def walk(d: Path) -> None:
+    def walk(d: Path, st=None) -> None:
+        if st is not None and buildids.looks_extracted(d):
+            add(identify_folder(d), st)
+            return
         try:
             with os.scandir(d) as it:
                 entries = sorted(it, key=lambda e: e.name.lower())
@@ -183,21 +209,28 @@ def find(folders) -> list:
                     if os.path.splitext(e.name)[1].lower() in EXTS:
                         st = e.stat(follow_symlinks=False)
                         if st.st_size >= MIN_SIZE:
-                            add(Path(e.path), st)
+                            add(identify(Path(e.path)), st)
                 elif e.is_dir(follow_symlinks=False):
                     n = e.name.lower()
                     if n not in SKIP and not n.startswith(("$", ".")) and not excluded(e.path, n):
-                        walk(Path(e.path))
+                        walk(Path(e.path), e.stat(follow_symlinks=False))
             except OSError:
                 continue
 
     for d in folders:
         d = Path(d)
         if d.is_file() and d.suffix.lower() in EXTS:
-            add(d, d.stat())
+            add(identify(d), d.stat())
         elif d.is_dir():
-            walk(d)
-    return [identify(p) for p in found]
+            try:
+                st = d.stat()
+            except OSError:
+                st = None
+            if st is not None and buildids.looks_extracted(d):
+                add(identify_folder(d), st)   # the chosen folder itself is one game
+            else:
+                walk(d)
+    return found
 
 
 def games_found(items: list) -> dict:

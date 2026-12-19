@@ -6,7 +6,36 @@ Every package is built from your files and keys and signed with your own Huawei 
 <p align="center"><b>在 Windows 电脑上把你自己的 Switch 游戏做成鸿蒙应用，装到你自己的手机上玩。</b><br>
 每个安装包都用你的文件和密钥构建，用你自己的华为开发者账号签名。手机上运行的是游戏自己的代码，事先在电脑上处理好，中间没有模拟器。</p>
 
-[English](#english) | [中文](#chinese)
+[English](#english) | [中文](#chinese) | [BOTW 后端支持](#botw)
+
+<a id="botw"></a>
+
+## BOTW 后端支持与当前状态（本项目新增）
+
+> 本仓库整体是 **NX2Harmony** 项目：Windows 桌面端、命令行、各游戏适配层与后端源码。下面补充本项目新增的 **《塞尔达传说 旷野之息》BOTW 后端支持**、当前排查状态与应急处理；完整项目说明见下方 [English](#english) / [中文](#chinese)。
+
+### 一、项目说明
+
+1. **声明**：本仓库是 **NX2Harmony 项目**，并包含本项目新增的 **BOTW（塞尔达传说 旷野之息）后端支持**。本项目**使用大肥鱼构建**。**本人Eidosper生成的代码部分不保留任何知识产权诉求，其余代码请你遵守原来的许可。** 仓库中来自 NX2Harmony、nxnative、totk-android、Ryujinx 等第三方项目的代码、文档和二进制仍归原作者所有，按各自原有许可证使用，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。请只使用你自己拥有、并从自己的卡带或主机导出的游戏文件、密钥和固件；仓库不包含游戏代码、着色器、字体、贴图、声音、密钥或固件。
+2. **对 TOTK 增加已解包目录识别**：扫描器除 `.nsp / .nsz / .xci / .xcz / .nup` 容器外，还会递归识别已解包目录。TOTK 1.4.3 目录内含 `exefs/`、`romfs/index.json`、`romfs/romfs.bin`（可选 `shared-fonts/`，带它时不需要 `prod.keys`）时直接采用，不再要求本体 + 更新 NSZ；采用前会校验 1.4.3 的 main build id、`romfs/index.json` 状态以及 `romfs.bin` 大小和 SHA-256。原来的容器方式继续保留。BOTW 目前从已解包的 1.9.0 目录构建。
+3. **正在 debug，欢迎大神们来帮助**：BOTW 已经能构建、安装并进入游戏，但雾、光照、水面与 TBDR 渲染语义仍在排查，尚未最终修好。欢迎提交 issue 或 PR；反馈请附手机型号、HarmonyOS 版本、游戏版本、复现步骤、最后几行日志和截图，**不要上传游戏文件、密钥、固件或签名文件**。排查记录见[笔记索引](backends/BOTW/docs/notes/README.md)、[错误路线汇总](backends/BOTW/docs/notes/错误路线汇总-2026-12-19.md)、[可能正确路线](backends/BOTW/docs/notes/可能正确路线与可能性评估-2026-12-19.md)、[TOTK 对照与全光照链路](backends/BOTW/docs/notes/TOTK对照与全光照链路-2026-12-19.md)和[光照研究](backends/BOTW/docs/notes/光照研究/README.md)。
+4. **建议直接使用 AI 部署**：推荐让 Claude Code、Codex 等 AI 编程助手按[安装 skill](.claude/skills/install-nx2harmony/SKILL.md)完成环境检查、构建和安装；只有安装并登录 DevEco Studio、Docker Desktop 首次要求 WSL 2/重启电脑、以及手机打开开发者模式和 USB 调试需要你亲自操作。详细说明见 [docs/install.zh-CN.md](docs/install.zh-CN.md)。BOTW 解包目录不需要 `prod.keys`；TOTK 容器方式和需要系统字体的游戏才需要密钥。
+
+### 二、目前 Bug 现状与应急处理
+
+当前 BOTW 默认配置是 **B0 雾/亮度基线 + 设置页「画面 › 水面透明」默认开**：雾正常、大场景亮度正常、林克正常，水面能透明看到湖底和鱼，但不同距离的水都偏清澈，水面反射和深度着色丢失；关掉「水面透明」会回到原来的深色/黑水表现。根因仍在排查，当前只是可玩的折中方案。
+
+| 现象 | 应急处理 |
+|---|---|
+| 水面透明、缺少反射或远近层次 | 当前默认折中方案。需要对比原版水面时可在设置页「画面」关闭「水面透明」，但关闭后水会发黑/偏深；不要把它当成已修好。 |
+| 雾块状闪烁、整场过亮、水面透明但过亮 | 恢复设置页「画面」默认值并重启游戏，不要叠加旧的诊断配置。 |
+| 满屏雾、全黑、林克发黑 | 多半是旧诊断项或设备上残留 `env-dev-*.txt`。不要打开 `TOTK_OHOS_FOG_ALWAYS=1`、`FOG_CMP*`、`TILE_INIT=1` 等旧开关；恢复默认设置、清掉旧的诊断 env 文件后重启游戏。 |
+| 性能 / 60、120 帧 | 目前没有已验证的 60/120 帧结论；不要用整屏 discard、强制 `gl_FragDepth` 或绕开 TBDR tile 预拒这类牺牲渲染管线正确性的做法。 |
+| TOTK 解包目录识别失败 | 确认目录下确实有 `exefs/`、`romfs/index.json`、`romfs/romfs.bin` 且版本是 1.4.3；不完整、版本不符或哈希不匹配时需要重新解包，或改用原容器 + 1.4.3 更新 NSZ。不要修改期望清单和哈希校验。 |
+
+另外，`nxnative` 和 `zstd` 只会在游戏库检测到《塞尔达传说 时之笛》时才要求；只玩 BOTW 或 TOTK 时不需要它们。[CONTRIBUTING.md](CONTRIBUTING.md) 里有贡献方式；更多 BOTW 输入和画面开关见 [backends/BOTW/README.md](backends/BOTW/README.md)。
+
+---
 
 # English
 
@@ -30,13 +59,15 @@ NX2Harmony is a Windows desktop app with a command line beside it. From your own
 
 | Game | Version | Status | What you need |
 |---|---|---|---|
-| The Legend of Zelda: Tears of the Kingdom | 1.4.3 | Verified | Base game: the card `.xci` (1.0.0, or a card that already carries 1.2.1), the eShop `.nsp` / `.nsz`, or an `.xcz` (NSZ and XCZ are decompressed inside the build). The 1.4.3 update as `.nsz` only (the backend takes no other format; an `.nsp` you dumped can be compressed with nsz first). `prod.keys`. With an eShop or `.xcz` base, the system fonts come from firmware dumped from your own console (in a folder next to `prod.keys`) or from one of your own game card images (`.xci`, not necessarily of this game) in the game folder |
+| The Legend of Zelda: Tears of the Kingdom | 1.4.3 | Verified | Base game: the card `.xci` (1.0.0, or a card that already carries 1.2.1), the eShop `.nsp` / `.nsz`, an `.xcz` (NSZ and XCZ are decompressed inside the build), or an unpacked 1.4.3 folder with `exefs/`, `romfs/index.json` and `romfs/romfs.bin` (plus optional `shared-fonts/`, which needs no keys). The 1.4.3 update as `.nsz` only for container input (not needed with an unpacked folder; the backend takes no other update format, and an `.nsp` you dumped can be compressed with nsz first). `prod.keys`. With a container / eShop or `.xcz` base, the system fonts come from firmware dumped from your own console (in a folder next to `prod.keys`) or from one of your own game card images (`.xci`, not necessarily of this game) in the game folder |
+| The Legend of Zelda: Breath of the Wild | 1.9.0 (v1114112) | Being optimized | An unpacked 1.9.0 folder: `exefs/` (main, sdk, subsdk0, rtld) and `romfs/` with the update merged (`System/Version.txt` is 1.9.0); DLC goes in `aoc1/` and `aoc2/` beside it. The scanner also recognizes NSP / NSZ / XCI / XCZ / NUP, but BOTW builds from the unpacked folder; no `prod.keys` or firmware fonts are needed |
 | The Legend of Zelda: Ocarina of Time | v131072 | Being optimized | The Switch 2 version's `.nup` holding the v131072 update. The system fonts are read once from one of your own game card images (`.xci`, not necessarily of this game) or from firmware dumped from your own console (needs `prod.keys`) |
 | Pokémon Legends: Z-A | 2.0.2 | Being optimized | The Switch 2 Edition's `.nup` holding the 2.0.2 update. The system fonts as for Ocarina of Time |
 
 **Verified**: played through on a phone. **Being optimized**: builds and plays; the frame rate and a few pictures are still being tuned. A version marked **Being adapted** is shown but not built. The full table, with title IDs and backends, is [games.tsv](games.tsv); every newly adapted version adds a row.
 
 - **Tears of the Kingdom**: the first build makes the shader seed (about 3 minutes); later builds reuse what is already prepared and only pack again.
+- **Breath of the Wild**: builds from an unpacked 1.9.0 folder; rendering (fog / lighting / water) is still being debugged (see the BOTW section at the top).
 - **Pokémon Legends: Z-A**: after the first install the phone unpacks the game's shaders once (about 1 minute), then the PC translates them (about 1 hour) and sends them back to the phone.
 - **Ocarina of Time**: every shader is translated on the PC.
 
@@ -112,7 +143,7 @@ What is where:
 - `nx2h/fonts.py`: the console's system fonts, read once from one of your own card images or from your own console's firmware and kept for every game.
 - `nx2h/bundle.py`, `nx2h/signing.py`, `nx2h/agc.py`: each game's bundle name and its signing (a debug certificate and profile requested from Huawei in the background).
 - `nx2h/mirrors.py`: picking download sources by speed; switched off until it has been tested on a fresh PC.
-- `nx2h/backends/`: one adapter per adapted version, each driving one game backend (Tears of the Kingdom: NativeGames-harmonyos; Z-A: LZA; Ocarina of Time: OOT, which also needs nxnative; all three build on totk-android at a pinned commit).
+- `nx2h/backends/`: one adapter per adapted version, each driving one game backend (Tears of the Kingdom: NativeGames-harmonyos; Breath of the Wild: BOTW; Z-A: LZA; Ocarina of Time: OOT, which also needs nxnative; all build on totk-android at a pinned commit).
 - `backends/`: the game backends' sources, copies imported from each backend's own project ([backends/README.md](backends/README.md)), with prebuilt libopus / libvpx (`prebuilt-ohos`) and `backends/SOURCES.tsv`, which records where each came from and pins totk-android and nxnative. Those two are fetched, not copied: the Environment page clones totk-android into `backends\totk-android`; nxnative goes into `backends\nxnative` or beside this repository. Another place for a backend can go into `nx2h.local.json` under `backends`. Without a backend the app recognizes its game but does not build it.
 - `packaging/`: `build.py` packs the app; `full_bundle.py` makes the full package for a clean PC from the committed `backends/` (the packed app, the backends' sources, the whole totk-android tree at the pinned commit, the parts of nxnative that Ocarina of Time runs, prebuilt libraries; no game content). Before copying anything it refuses uncommitted changes under `backends/`, files that would tell who packed it or where, and pictures not listed in `packaging/bundle_pictures.tsv`. `backend_import.py` imports or updates a backend from its project.
 - `games.tsv`: the HarmonyOS verification table (Verified and Being optimized versions).
@@ -162,13 +193,15 @@ NX2Harmony 是一个 Windows 桌面软件，另带命令行。它用你自己的
 
 | 游戏 | 版本 | 状态 | 需要的文件 |
 |---|---|---|---|
-| 塞尔达传说 王国之泪 | 1.4.3 | 已验证 | 本体：卡带 `.xci`（1.0.0，或已含 1.2.1 更新的卡带）、eShop 版 `.nsp` / `.nsz`，或 `.xcz`（NSZ、XCZ 在构建里自动解压）。1.4.3 更新只收 `.nsz`（后端只认这种格式，自己导出的 `.nsp` 可以先用 nsz 压缩）。`prod.keys`。用 eShop 版或 `.xcz` 本体时，系统字体从你主机导出的固件（放在 `prod.keys` 旁边的文件夹里）或游戏文件夹里你自己的一张游戏卡带镜像（`.xci`，不必是这个游戏的）取 |
+| 塞尔达传说 王国之泪 | 1.4.3 | 已验证 | 本体：卡带 `.xci`（1.0.0，或已含 1.2.1 更新的卡带）、eShop 版 `.nsp` / `.nsz`、`.xcz`（NSZ、XCZ 在构建里自动解压），或已解包的 1.4.3 目录（里面有 `exefs/`、`romfs/index.json`、`romfs/romfs.bin`，自带 `shared-fonts/` 时不需要密钥）。容器方式再配 1.4.3 更新 `.nsz`（后端只认这种更新格式，自己导出的 `.nsp` 可以先用 nsz 压缩；已解包目录不需要）。容器方式下 `prod.keys`；用 eShop 版或 `.xcz` 本体时，系统字体从你主机导出的固件（放在 `prod.keys` 旁边的文件夹里）或游戏文件夹里你自己的一张游戏卡带镜像（`.xci`，不必是这个游戏的）取 |
+| 塞尔达传说 旷野之息 | 1.9.0（v1114112） | 优化中 | 已解包的 1.9.0 游戏目录：`exefs/`（main、sdk、subsdk0、rtld）和 `romfs/`（更新已合并，`System/Version.txt` 是 1.9.0）；DLC 放同级 `aoc1/`、`aoc2/`。扫描器也会识别 NSP / NSZ / XCI / XCZ / NUP，但 BOTW 从解包目录构建；不需要 `prod.keys`，也不需要固件字体（字体在游戏自己的 RomFS 里） |
 | 塞尔达传说 时之笛 | v131072 | 优化中 | Switch 2 版的 `.nup`（含 v131072 更新）。系统字体从你自己的一张游戏卡带镜像（`.xci`，不必是这个游戏的）或你主机导出的固件取一次（要 `prod.keys`） |
 | 宝可梦传说 Z-A | 2.0.2 | 优化中 | Switch 2 Edition 的 `.nup`（含 2.0.2 更新）。系统字体同时之笛 |
 
 **已验证**：在手机上玩通过。**优化中**：能构建、能玩，帧率和个别画面还在调。标为“适配中”的版本只显示，不能构建。完整的表（含 title ID 和后端）见 [games.tsv](games.tsv)，每适配完一个版本就加一行。
 
 - **王国之泪**：第一次构建要做着色器种子（约 3 分钟）；之后再构建会复用已准备好的结果，只重新打包。
+- **旷野之息**：从已解包的 1.9.0 目录构建；雾/光照/水面渲染仍在排查（见顶部 BOTW 部分）。
 - **宝可梦传说 Z-A**：第一次装到手机后，手机先解包一次游戏的着色器（约 1 分钟），再在电脑上翻译（约 1 小时）并推回手机。
 - **时之笛**：着色器全部在电脑上翻译。
 
@@ -244,7 +277,7 @@ python nx2h.py build [<文件夹>...] [-k <prod.keys 所在文件夹>] [--game <
 - `nx2h/fonts.py`：主机的系统字体，从你自己的一张卡带镜像或你主机导出的固件里取一次，所有游戏共用。
 - `nx2h/bundle.py`、`nx2h/signing.py`、`nx2h/agc.py`：每个游戏的包名和签名（在后台向华为申请调试证书和 Profile）。
 - `nx2h/mirrors.py`：按测速选择下载源；在新电脑上实测之前一直关着。
-- `nx2h/backends/`：每个已适配版本一个适配层，各自驱动一个游戏后端（王国之泪：NativeGames-harmonyos；Z-A：LZA；时之笛：OOT，另需 nxnative；三个后端都建在固定提交的 totk-android 上）。
+- `nx2h/backends/`：每个已适配版本一个适配层，各自驱动一个游戏后端（王国之泪：NativeGames-harmonyos；旷野之息：BOTW；Z-A：LZA；时之笛：OOT，另需 nxnative；都建在固定提交的 totk-android 上）。
 - `backends/`：各游戏后端的源码，是从各后端自己的工程导入的副本（见 [backends/README.md](backends/README.md)），另有预编译的 libopus / libvpx（`prebuilt-ohos`）和 `backends/SOURCES.tsv`：记着每一份从哪来，并固定 totk-android 和 nxnative 的提交。这两个用时再取，不拷进来：“环境”页把 totk-android 克隆到 `backends\totk-android`；nxnative 放到 `backends\nxnative` 或本仓库旁边。后端也可以放在别处，在 `nx2h.local.json` 的 `backends` 里写它的位置。缺后端时，软件能识别对应的游戏，但不能构建。
 - `packaging/`：`build.py` 打包软件；`full_bundle.py` 用已提交的 `backends/` 为干净的电脑做完整包（打包好的软件、各后端的源码、固定提交的整个 totk-android、时之笛要用的那部分 nxnative、预编译库，不含游戏内容）。拷贝任何东西之前，它会拒绝 `backends/` 下没提交的改动、能看出是谁、在哪打的包的文件，以及 `packaging/bundle_pictures.tsv` 里没登记的图片。`backend_import.py` 从后端自己的工程导入或更新后端。
 - `games.tsv`：鸿蒙验证表（已验证和优化中的版本）。

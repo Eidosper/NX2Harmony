@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "nx2h.u000000.botw",
+    "vendor": "NativeGames",
+    "versionCode": 100004,
+    "versionName": "0.5.0",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

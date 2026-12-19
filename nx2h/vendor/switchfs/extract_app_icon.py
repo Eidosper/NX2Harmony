@@ -11,7 +11,7 @@ from .extract_romfs import index_romfs
 from .extract_shared_fonts import Slice, load_keys, nca_romfs
 
 LANGUAGES = ['AmericanEnglish', 'BritishEnglish', 'Japanese', 'French', 'German', 'LatinAmericanSpanish', 'Spanish',
-             'Italian', 'Dutch', 'CanadianFrench', 'Portuguese', 'Russian', 'Korean', 'TraditionalChinese', 'SimplifiedChinese']
+             'Italian', 'Dutch', 'CanadianFrench', 'Portuguese', 'Russian', 'Korean', 'SimplifiedChinese', 'TraditionalChinese']
 
 
 def control_nca(game, keys, title):

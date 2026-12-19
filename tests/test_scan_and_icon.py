@@ -171,6 +171,60 @@ class Find(Folder):
         self.assertEqual([it.path for it in scan.find([p])], [p])
         self.assertEqual(scan.find([self.dir / "missing"]), [])
 
+    def test_an_unpacked_totk_folder_is_found_and_picked_without_update(self):
+        head = bytearray(0x60)
+        head[:4] = b"NSO0"
+        head[0x40:0x60] = bytes.fromhex("277178b7dba1b6d4949a84778d4abc58" + "00" * 16)
+        game = self.dir / "library" / "TOTK" / "runtime"
+        self.file("library/TOTK/runtime/exefs/main", bytes(head), self.MB)
+        self.file("library/TOTK/runtime/romfs/index.json", b'{"status":"pass"}')
+        self.file("library/TOTK/runtime/romfs/romfs.bin", b"x", self.MB)
+        items = scan.find([self.dir / "library" / "TOTK"])
+        self.assertEqual([(it.kind, it.base_title, it.titles) for it in items],
+                         [("dir", TOTK, [(TOTK, "v720896", "base")])])
+        from nx2h.backends.totk_v143 import Backend
+        be = object.__new__(Backend)
+        inputs, problems = be.pick_inputs(items)
+        self.assertEqual(inputs, {"dir": game})
+        self.assertEqual(problems, [])
+
+    def test_totk_container_inputs_still_need_base_and_update(self):
+        from nx2h.backends.totk_v143 import Backend
+        be = object.__new__(Backend)
+        xci = scan.Item(Path("base.xci"), "xci", [(TOTK, "v0", "base")])
+        upd = scan.Item(Path("upd.nsz"), "nsz", [(TOTK_UPD, "v720896", "update")])
+        inputs, problems = be.pick_inputs([xci, upd])
+        self.assertEqual(inputs, {"base": Path("base.xci"), "update": Path("upd.nsz")})
+        self.assertEqual(problems, [])
+        _, problems = be.pick_inputs([xci])
+        self.assertTrue(problems and "1.4.3" in problems[0])
+
+    def test_an_unpacked_totk_folder_without_packed_romfs_is_reported(self):
+        head = bytearray(0x60)
+        head[:4] = b"NSO0"
+        head[0x40:0x60] = bytes.fromhex("277178b7dba1b6d4949a84778d4abc58" + "00" * 16)
+        game = self.dir / "library" / "TOTK" / "runtime"
+        self.file("library/TOTK/runtime/exefs/main", bytes(head))
+        self.file("library/TOTK/runtime/romfs/System/Version.txt", b"1.4.3\n")
+        items = scan.find([self.dir / "library" / "TOTK"])
+        from nx2h.backends.totk_v143 import Backend
+        be = object.__new__(Backend)
+        _, problems = be.pick_inputs(items)
+        self.assertTrue(problems and "index.json" in problems[0] and "romfs.bin" in problems[0])
+
+    def test_an_unpacked_game_folder_is_found_by_its_main_build_id(self):
+        head = bytearray(0x60)
+        head[:4] = b"NSO0"
+        head[0x40:0x60] = bytes.fromhex("cd57b23fa4bbad65803d9788c01821ee" + "00" * 16)
+        game = self.dir / "library" / "BOTW" / "extracted"
+        self.file("library/BOTW/extracted/exefs/main", bytes(head))
+        self.file("library/BOTW/extracted/romfs/System/Version.txt", b"1.9.0\n")
+        items = scan.find([self.dir / "library"])
+        self.assertEqual([(it.kind, it.base_title, it.titles) for it in items],
+                         [("dir", "01007EF00011E000", [("01007EF00011E000", "v1114112", "base")])])
+        self.assertEqual(items[0].path, game)
+        self.assertEqual([it.path for it in scan.find([game])], [game])
+
 
 class Icons(Folder):
     def test_localized_record(self):
@@ -214,6 +268,23 @@ class Icons(Folder):
         item = scan.identify(self.file(f"Zelda [{TOTK}][v0].xci", card()))
         self.assertFalse(icon.from_files(TOTK, [item], None))
         self.assertFalse(icon.from_files(TOTK, [item], self.dir / "no-keys-here"))
+
+    def test_file_icon_replaces_an_online_fallback(self):
+        icon.ICONS.mkdir(parents=True, exist_ok=True)
+        online = icon.ICONS / f"{OOT}.online.jpg"
+        online.write_bytes(PNG)
+        meta = tlv({icon.T_ICON: JPEG})
+        p = self.file("oot.nup", nup([(OOT, 0, 0, meta)]))
+        self.assertEqual(icon.cached(OOT), online)
+        self.assertTrue(icon.extract(OOT, [scan.identify(p)], None, online=False))
+        self.assertEqual(icon.cached(OOT), icon.local_cached(OOT))
+        self.assertEqual(icon.local_cached(OOT).read_bytes(), JPEG)
+        online.unlink()
+
+    def test_simplified_chinese_is_the_default(self):
+        self.assertEqual(icon.REGIONS[0], "CN.zh")
+        src = (Path(icon.__file__).parent / "vendor" / "switchfs" / "extract_app_icon.py").read_text(encoding="utf-8")
+        self.assertLess(src.index("'SimplifiedChinese'"), src.index("'TraditionalChinese'"))
 
     def test_sources_order(self):
         a = scan.Item(Path("u.nsz"), "nsz", [(TOTK_UPD, "v1", "update")])

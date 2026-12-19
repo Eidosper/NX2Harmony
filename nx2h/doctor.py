@@ -334,6 +334,19 @@ def upstream_checks(backend: str, root: Path, code: int) -> list:
     return out
 
 
+def _game_in_library(title_id: str) -> bool:
+    """Whether the chosen game-library folder holds this title. Backend-only tools (Ocarina of Time's nxnative and
+    zstd) are asked for only once their game has been detected, not for every player of the other games."""
+    folder = config.local().get("library", "")
+    if not folder or not Path(folder).is_dir():
+        return False
+    from . import scan
+    try:
+        return title_id in scan.games_found(scan.find([folder]))
+    except OSError:
+        return False
+
+
 def checks() -> list:
     config.refresh_path()   # "重新检查" also sees a tool installed outside the app since it started
     out = []
@@ -391,31 +404,35 @@ def checks() -> list:
         elif up_code is None:
             out.append(Check("upstream", "参考仓库 totk-android 在固定提交", False, "先装好上面的 Python 再检查"))
         out += signing_checks(sign_ok, no_jbr)
-        bes = [load(row["backend"])(Events(), hdc) for row, _ in ready]
-        for be in bes:   # a backend whose steps still to run use seedds/nxnative (Ocarina of Time's shader tools)
+        bes = [(row, load(row["backend"])(Events(), hdc)) for row, _ in ready]
+        for row, be in bes:   # a backend whose steps still to run use seedds/nxnative (Ocarina of Time's shader tools)
             if getattr(be, "needs_nxnative", None) and be.needs_nxnative() and not be.nxnative():
+                if row["backend"] == "oot_v131072" and not _game_in_library(row["title_id"]):
+                    continue
                 out.append(Check("nxnative", f"nxnative（{be.name}的着色器工具）", False, "未找到", None,
                                  again + be.nxnative_how()))
-        for be in bes:   # a backend whose steps still to run need the zstd program (Ocarina of Time's shader list)
+        for row, be in bes:   # a backend whose steps still to run need the zstd program (Ocarina of Time's shader list)
             if getattr(be, "needs_zstd", None) and be.needs_zstd() and not be.zstd():
+                if row["backend"] == "oot_v131072" and not _game_in_library(row["title_id"]):
+                    continue
                 out.append(Check("zstd", f"zstd（{be.name}的着色器清单用）", False, "未安装", _winget("Meta.Zstandard"),
                                  "winget install Meta.Zstandard"))
                 break
         from .backends.common import BaseBackend
         opus = BaseBackend.PREBUILT["native-opus"]   # the package's prebuilt libopus (backends/prebuilt-ohos) needs no build
         if any(not (be.root / "artifacts" / opus).is_file() and not (be.root.parent / "prebuilt-ohos" / opus).is_file()
-               for be in bes):
+               for _, be in bes):
             pw = os.environ.get("TOTK_PWSH") or shutil.which("pwsh")
             out.append(Check("pwsh", "PowerShell 7（编译 libopus 用）", bool(pw), pw or "未安装",
                              _winget("Microsoft.PowerShell"), "winget install Microsoft.PowerShell"))
-        need_keys = any(be.needs_keys() for be in bes)
+        need_keys = any(be.needs_keys() for _, be in bes)
         keys = config.key_candidates()
         keys_ok = bool(keys) if need_keys else (True if keys else None)   # not needed once the game data is prepared
         out.append(Check("keys", "prod.keys（你自己的 Switch 导出）", keys_ok,
                          str(keys[0]) if keys else ("游戏数据已准备好，暂时用不到" if not need_keys else "未找到"),
                          None, "放到 %USERPROFILE%\\.switch\\prod.keys，或构建时用 -k 指定所在文件夹"))
         need = {}
-        for be in bes:   # room for the biggest game still to prepare (one is built at a time; cli.cmd_build checks again)
+        for _, be in bes:   # room for the biggest game still to prepare (one is built at a time; cli.cmd_build checks again)
             drive = be.root.drive or str(be.root)
             need[drive] = max(need.get(drive, 5), getattr(be, "disk_gb", 80) if be.needs_inputs() else 5)
         for drive, gb in need.items():

@@ -1,47 +1,79 @@
 # NX2Harmony
 
-把你自己拥有并从自己的卡带 / 主机导出的 Switch 游戏，在 Windows 上构建成鸿蒙应用（HAP），安装到自己的鸿蒙手机上运行。手机上运行的是游戏自己的代码，中间没有模拟器。
+大家好我是大肥鱼。
 
-## 当前版本：大肥鱼1214 + BOTWRecompAndroid（推荐）
+这个项目叫 **NX2Harmony**：把你自己的 Switch 游戏，在 Windows 电脑上打包成鸿蒙应用（HAP），再装到你自己的鸿蒙手机上玩。手机上跑的是游戏自己的代码，不是模拟器；游戏文件、密钥和固件都得来自你自己买的卡带或自己的主机。
 
-- 新版本基于 **大肥鱼1214 + [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid)** 构建（`backends/botwrecomp`），并包含 **华为马良 GPU（Maleoon）的修正**，效果相比旧版本大幅度提高。
-- PC 端 `games.tsv` 中《塞尔达传说 旷野之息》的默认后端已切换为 `botwrecomp`；旧的基于 TOTK 的后端（`botw_v1114112`）仅作实验性适配保留。
-- 旷野之息版本：**1.9.0（v1114112）**；目标档位 30 / 60 / 120Hz（可不满帧），高分辨率、HDR、鸿蒙原生超分插帧与光追按阶段推进。
-- 旷野之息支持两种输入形态：
-  1. 已解包的 1.9.0 目录：`exefs/` + 合并后的 `romfs/`，`System/Version.txt` 为 1.9.0（就地使用，不复制游戏文件）；
-  2. 本体容器（XCI / NSP / XCZ / NSZ）+ 1.9.0 更新容器（NSP / NSZ）：NSZ / XCZ 自动解压，容器解包与 RomFS 合并需要 `prod.keys`。
-- 其他游戏（《王国之泪》1.4.3、《宝可梦传说 Z-A》2.0.2、《时之笛》v131072）保持原有适配设定，详见 [games.tsv](games.tsv)。
+## 怎么运行
 
-## 旧版本：大肥鱼1017 + 原 TOTK 后端（不推荐）
+**最推荐：把本仓库网址复制给你的 AI 助手，让它帮你部署。**
 
-- 旧版本使用 **大肥鱼1017 + 原 TOTK 后端** 构建（`backends/BOTW` / `nx2h/backends/botw_v1114112.py`）。
-- 该版本 **bug 太多修不完**（雾、光照、水面、TBDR 渲染语义等问题无法彻底解决），现在不再推荐使用，仅保留作实验性适配与历史参考。
-- 旧后端目录说明：[backends/BOTW/本后端不推荐使用.md](backends/BOTW/本后端不推荐使用.md)
-- 旧版本 README 归档索引：[README-旧版-大肥鱼1017.md](README-旧版-大肥鱼1017.md)
+把 `https://github.com/Eidosper/NX2Harmony` 丢给 Claude Code、Codex 之类的 AI 编程助手，再告诉它游戏文件和 `prod.keys` 放在哪，它会照着仓库里的[安装 skill](.claude/skills/install-nx2harmony/SKILL.md)检查环境、构建并安装到手机。只有登录华为账号、第一次装 Docker Desktop 时可能要求重启电脑、以及在手机上点“允许调试”这几步需要你亲自操作。
 
-## 直接下载整包 / git clone 使用
+也可以自己手动运行：
 
-- **直接下载整包**：在仓库的 Releases 页面下载 Windows 整包（full package）压缩包，解压后即可使用。
-- **直接 `git clone` 也等同于拿到发行包**：仓库已将 Windows 直接运行所需的文件纳入版本管理——`NX2Harmony.exe`（图形界面）、`nx2h.exe`（命令行）、`_internal/`（运行依赖）与 `licenses/`（许可文件）都在仓库里，clone 下来无需再自行打包即可运行。`data/`、`work/`、`logs/`、`build/`、`dist/` 等本机运行与构建产物仍不进入仓库。
-- **快速开始**：
-  1. 解压整包或 clone 仓库到本机；
-  2. 双击 `NX2Harmony.exe`，在「游戏库」选择你的游戏文件所在目录，按界面提示构建并安装到手机；
-  3. 也可以使用命令行，例如旷野之息：
+1. 在仓库的 Releases 页面下载 Windows 整包并解压，或者直接 `git clone` 本仓库。仓库里已经带了 `NX2Harmony.exe`（图形界面）、`nx2h.exe`（命令行）、`_internal/`（运行依赖）和 `licenses/`（许可文件），clone 下来就能直接跑，不用自己重新打包。
+2. 双击 `NX2Harmony.exe`，在“游戏库”里选择游戏文件所在的文件夹，然后跟着界面提示构建并安装到手机。
+3. 习惯命令行的话可以用 `nx2h.exe`，比如构建旷野之息：
 
-     ```powershell
-     nx2h.exe build <游戏文件夹> --game 01007EF00011E000
-     ```
+   ```powershell
+   nx2h.exe build <游戏文件夹> --game 01007EF00011E000
+   ```
 
-     加 `--no-install` 只构建 HAP，不安装到手机。
-- 电脑与手机的依赖、签名和常见问题见 [安装文档](docs/install.zh-CN.md)；工作原理见 [docs/how-it-works.md](docs/how-it-works.md)。
+   加上 `--no-install` 就只构建安装包，不装到手机上。
+
+电脑需要装好 DevEco Studio 并登录你自己的华为账号用于签名；手机需要打开开发者模式和 USB 调试，用数据线连到电脑。完整步骤在[安装文档](docs/install.zh-CN.md)里。
+
+## 现在能玩什么，后端分别是谁做的
+
+这个项目里的后端分成两组：一组是 **Eidosper 使用大肥鱼移植的**，另一组是 **kongmuqiu（原作者）使用 Claude 大小姐移植的**。
+
+| 游戏 | 版本 | 后端 | 移植 / 维护 | 当前状态 |
+|---|---|---|---|---|
+| 《塞尔达传说 旷野之息》 | 1.9.0 | `botwrecomp`（默认） | Eidosper 使用大肥鱼移植 | 优化中 |
+| 《塞尔达传说 旷野之息》 | 1.9.0 | `botw_v1114112`（旧后端） | Eidosper 使用大肥鱼移植 | 仅作实验保留 |
+| 《塞尔达传说 王国之泪》 | 1.4.3 | `totk_v143` | kongmuqiu（原作者）使用 Claude 大小姐移植 | 已验证 |
+| 《塞尔达传说 王国之泪》 | 1.4.3 | `totkrecomp`（第二后端） | Eidosper 使用大肥鱼移植 | 计划中，还没进仓库 |
+| 《宝可梦传说 Z-A》 | 2.0.2 | `za_202` | kongmuqiu（原作者）使用 Claude 大小姐移植 | 优化中 |
+| 《塞尔达传说 时之笛》 | v131072 | `oot_v131072` | kongmuqiu（原作者）使用 Claude 大小姐移植 | 优化中 |
+
+另外，TOTK 1.4.3 直接识别已解包目录的支持，是 Eidosper 使用大肥鱼在原有 `totk_v143` 后端上补的。
+
+游戏文件方面：
+
+- **《旷野之息》**：默认走 `botwrecomp`，可以给已解包的 1.9.0 目录（里面有 `exefs/` 和合并好更新的 `romfs/`），也可以给 XCI / NSP / XCZ / NSZ 本体加 1.9.0 更新；给容器文件时需要 `prod.keys`。旧的 `botw_v1114112` 后端基于以前那套 TOTK 方案，问题比较多，只留作对照，平时不建议用。
+- **《王国之泪》**：当前的 `totk_v143` 既支持已解包的 1.4.3 目录，也支持原来的容器方式。
+- **《宝可梦传说 Z-A》和《时之笛》**：能构建和游玩，画面和性能还在继续优化。
+
+每个游戏具体支持什么文件、对应哪个后端，都写在 [games.tsv](games.tsv) 里。
+
+## 计划中的王泪第二后端：`totkrecomp`
+
+现在《王国之泪》用的是原作者那套 `totk_v143`（基于 NativeGames-harmonyos / totk-android）。我准备再加一个和它并行的新后端，名字叫 **`totkrecomp`**。
+
+它主要参考的是 mamcjr 的 **TOTKDroid**（以前叫 TOTKRecompAndroid，和 BOTWRecompAndroid 是同一套重编译引擎出来的）。它跑王泪 1.4.3 的思路是让游戏自己的 ARM64 代码直接跑起来（native 模式），再把 NVN 画面调用转换成 Vulkan；同样不是模拟器。
+
+计划是让 `totkrecomp` 和现有的 `totk_v143` 同时存在：旧后端留着当退路，新后端先在麒麟 9050 / Maleoon 955 上把“能进游戏、能正常玩、帧数比旧后端好”这几件事验证完，再决定要不要设成默认。**目前这个后端还在筹备和验证阶段，代码还没进仓库，暂时还不能用。**
+
+## 目前还在折腾的问题
+
+- 《旷野之息》的画面还在继续调。现在默认能保证雾和亮度正常、林克正常，水面可以透明看到水底，但不同距离的水都偏清，缺少水面反射和远近层次。设置里关掉“水面透明”会回到以前偏黑的水面；这只是一个能玩的折中方案，不是已经修好了。
+- 如果遇到满屏是雾、画面全黑或者林克发黑，多半是开了以前的诊断开关，或者手机上还留着旧的 `env-dev-*.txt` 文件。恢复默认设置、别叠加那些旧开关，重启游戏一般就好了。
+- 正在 debug 阶段，欢迎大神来帮忙提 Issue 或 PR。反馈问题时请带上手机型号、HarmonyOS 版本、游戏版本、复现步骤、日志最后几行和截图；**不要上传游戏文件、密钥、固件或签名文件**。
 
 ## 更多文档
 
-- 新后端说明：[backends/botwrecomp/README.md](backends/botwrecomp/README.md)
+- 安装和常见问题：[docs/install.zh-CN.md](docs/install.zh-CN.md)
+- 工作原理：[docs/how-it-works.md](docs/how-it-works.md)
+- 新 BOTW 后端说明：[backends/botwrecomp/README.md](backends/botwrecomp/README.md)
+- 旧 BOTW 后端说明：[backends/BOTW/本后端不推荐使用.md](backends/BOTW/本后端不推荐使用.md)
 - 更新记录：[CHANGELOG.md](CHANGELOG.md)
-- 旧版完整说明与历史文档索引：[README-旧版-大肥鱼1017.md](README-旧版-大肥鱼1017.md)
-- 贡献与第三方声明：[CONTRIBUTING.md](CONTRIBUTING.md)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- 旧版说明归档：[README-旧版-大肥鱼1017.md](README-旧版-大肥鱼1017.md)
+- 参与贡献：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 第三方项目和许可：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## 声明
 
-本项目仅用于你本人拥有并合法导出的游戏文件、密钥与固件。仓库不包含任何游戏本体、DLC、密钥、固件或签名文件；构建产物请自行保留，不要上传或传播。
+本仓库是 NX2Harmony 项目，包含我新增的《旷野之息》后端支持、TOTK 已解包目录识别等改动。本项目使用**大肥鱼（肥鱼）**辅助构建和贡献；**本人使用大肥鱼（肥鱼）贡献的部分不保留任何知识产权诉求**。其中部分代码参考、复制或改写自其他项目，这些第三方代码、文档和二进制仍归原作者所有，按各自原有的许可证使用；其余代码遵守项目原来的许可证，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+本项目只用于你自己拥有并合法导出的游戏文件、密钥和固件。仓库不包含任何游戏本体、DLC、密钥、固件或签名文件；构建出来的 HAP 和推送到手机上的游戏数据请自己保留，不要上传或传播。

@@ -1,5 +1,7 @@
 # 旷野之息 1.9.0（v1114112）后端设计
 
+> 2026-12-21 起，`games.tsv` 的旷野之息默认后端已改为 `botwrecomp`（`backends/botwrecomp` + `nx2h/backends/botwrecomp.py`，支持已解包 1.9.0 目录与 NSP/NSZ/XCI/XCZ 容器）；本文档描述的基于 TOTK 的 `botw_v1114112`（`backends/BOTW`）仅作实验性适配保留，bug 多且难以修复。
+
 这份文档定的是 `backends/BOTW` 与 `nx2h/backends/botw_v1114112.py` 的做法：为什么是这样一个后端、哪些东西直接
 复用王国之泪的、哪几处允许不同、数据落在手机的哪里、LUT 与诊断怎么进设置页。**它不是移植进度表**，进度按第 7 节
 的阶段走。

@@ -92,7 +92,9 @@ class Names(TempRepo):
                    "build-profile.template.json5", "local.ohos.example.ps1",
                    "backends/LZA/entry/build-profile.json5", "backends/OOT/native-harmonyos/local.ohos.example.ps1",
                    "backends/prebuilt-ohos/native-opus/build-ohos/opus/libopus.a",
-                   "backends/prebuilt-ohos/native-vpx/ohos/lib/libvpx.a")
+                   "backends/prebuilt-ohos/native-vpx/ohos/lib/libvpx.a",
+                   "NX2Harmony.exe", "nx2h.exe", "_internal/PySide6/Qt6Core.dll", "_internal/python313.dll",
+                   "licenses/LGPL-3.0.txt")
         r = self.hook()
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
 
@@ -125,7 +127,7 @@ class Names(TempRepo):
                  "game-v143/romfs-config.txt", "game-za/fonts/a.txt", "x/game-oot/runtime-index.bin",
                  "runtime-tables.bin", "shared-fonts/a.txt", "FontStandard.bfttf", "x/FontExt.BFOTF",
                  "seed.vkpack", "save/progress.sav", "out/entry-default-signed.hap", "out/x.hsp", "out/release.app",
-                 "NX2Harmony.exe", "x/a.dll", "entry/libs/arm64-v8a/libgame.so", "libopus.a", "NX2Harmony.zip",
+                 "x/a.dll", "entry/libs/arm64-v8a/libgame.so", "libopus.a", "NX2Harmony.zip",
                  "x.7z", "nx2h.p12", "x.pfx", "debug.p7b", "debug.cer", "debug.csr", "release.jks", "x.pem",
                  "release.keystore", "build-profile.json5", "signing/material/fd/0/x", "material/x",
                  "account.dat", "keys/key.dat", ".nx2h/login.log", ".ohos/config/default.cer.txt",

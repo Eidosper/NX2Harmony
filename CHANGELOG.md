@@ -4,6 +4,15 @@
 
 版本号格式：主版本.次版本.修订。每个版本注明它能构建的游戏版本（见 `games.tsv`）。
 
+## 未发布 · 2026-12-21 · 旷野之息默认改用 botwrecomp 后端
+
+- **BOTW 默认后端切到 `botwrecomp`**（基于 BOTWRecompAndroid 的新鸿蒙后端，体验较好）；旧的 `botw_v1114112`（基于 TOTK）保留在 `backends/BOTW` 与 `nx2h/backends/botw_v1114112.py`，仅作实验性适配，`games.tsv` 的说明里明确提示它 bug 多且难以修复。
+- **PC 端 `nx2h/backends/botwrecomp.py` 接入一键构建**：输入支持已解包 1.9.0 目录（就地使用，不复制 14 GiB 游戏文件）或本体容器（XCI / NSP / XCZ / NSZ）+ 1.9.0 更新容器（NSP / NSZ）；NSZ / XCZ 用 `nsz` 自动解压，容器用 `native-harmonyos/tools/extract_botw.py` 校验解出 ExeFS 并合并 RomFS（BKTR 增量更新走 hactool）；运行库 `scripts/build_ohos_runtime.ps1`、游戏代码库 `scripts/build_gamelib_ohos.ps1`、打包 `native-harmonyos/build_hap.ps1` 串成一键流程。
+- **推送复用旧后端数据**：手机已有旧后端 `game-botw/romfs.bin`（TOTKRFS1，14 GiB）+ `runtime-index.bin` 时只写 `extracted/romfs.link` 就地只读复用，不重推；全新手机才用 `tools/romfs_pack.py` 打包并推送 `extracted/romfs.bin` + `runtime-index.bin`。
+- **生成的游戏文件都在 `work/`**（`work/botwrecomp-data`、`work/botwrecomp-recomp`、`work/botwrecomp-ohos`），`backends/botwrecomp/` 只留源码、脚本与文档。
+- **README 重写与旧版归档**：新 `README.md` 说明旧版（大肥鱼1017 + 原 TOTK 后端，bug 太多修不完）与新版（大肥鱼1214 + BOTWRecompAndroid，含华为马良 GPU 修正，效果大幅提高）；旧版 README 归档为 `README-旧版-大肥鱼1017.md` 并在新 README 中索引；`backends/BOTW/本后端不推荐使用.md` 标注旧后端不推荐使用。
+- **直接 clone 即可运行发行版**：`.gitignore` 不再忽略 `NX2Harmony.exe`、`_internal/`（`nx2h.exe`、`licenses/` 本就在版本管理范围内），整包 Release 与 git clone 拿到同等可执行文件；`data/`、`work/`、`logs/`、`build/`、`dist/` 等本机产物仍忽略。
+
 ## 0.1.2 · 2026-11-18 · 后端源码进了本仓库
 
 - **三个游戏后端的源码在本仓库的 `backends/` 里**：`NativeGames-harmonyos`（王国之泪）、`LZA`（Z-A）、`OOT`（时之笛），都是从各自工程导入的副本。游戏本身的工作仍在各后端自己的工程里做，再用 `packaging/backend_import.py` 导入；NX2 自己的改动记成补丁，放在维护者电脑上的 `backends/patches/`（不进提交：补丁里引着原工程被改掉的行）。`backends/SOURCES.tsv` 记着每个文件夹从哪来，并固定 totk-android 和 nxnative 的提交（这两个用时再取，不拷进来）；预编译的 libopus / libvpx 在 `backends/prebuilt-ohos`。说明见 [backends/README.md](backends/README.md)。

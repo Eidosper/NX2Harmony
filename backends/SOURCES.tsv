@@ -1,9 +1,10 @@
 # Where each folder of backends/ comes from (packaging/backend_import.py keeps the backends' rows).
 # revision: a commit of a git project, or snapshot-<digest of the files taken> for a working folder;
 # patch: NX2's own changes against that revision (kept on the maintainer's PC, not committed), - for none;
-# the public upstreams (nxnative, totk-android) are pinned here and fetched, not copied (totk-android
-# also in each backend's native-harmonyos/UPSTREAM_PIN).
+# the public upstreams (nxnative, totk-android, botwrecomp) are pinned here and fetched, not copied
+# (totk-android also in each backend's native-harmonyos/UPSTREAM_PIN; botwrecomp has its own UPSTREAM_PIN)
 folder	backend	origin	revision	imported	patch
+botwrecomp	botwrecomp	https://github.com/mamcjr/BOTWRecompAndroid	96db1410d74f4b2245b047468c3db985a90182d5	2026-12-21	-
 LZA	za_202	LZA working folder (unpublished)	snapshot-af0118501f115c11	2026-11-18	patches/LZA.patch
 BOTW	botw_v1114112	BOTW working folder (unpublished)	snapshot-f842371bdeb44ea1	2026-12-03	-
 NativeGames-harmonyos	totk_v143	NativeGames-harmonyos (git project)	6960ae7a0d9c531e19c61b2a85d5bd9ec78f615c	2026-11-18	patches/NativeGames-harmonyos.patch

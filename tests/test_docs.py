@@ -226,6 +226,7 @@ def third_party_text(rel: str) -> bool:
     theirs to publish)."""
     name = Path(rel).name
     return ("vendor/" in rel or "third_party/" in rel or "/rawfile/licenses/" in rel or rel.startswith("packaging/licenses/")
+            or rel.startswith("licenses/") or rel.startswith("_internal/")
             or "LICENSE" in name
             or "NOTICES" in name or "AUTHORS" in name or "COPYING" in name)
 

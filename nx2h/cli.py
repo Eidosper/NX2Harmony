@@ -180,7 +180,7 @@ def _build(ev, row, title, its, items, be, hdc, inputs, keys, tag, install) -> i
     if not be.libs():
         ev.stage_end(False, "编译失败")
         return 1
-    ev.stage_end(True, "libtotk_ohos.so / libtotk_guest.so")
+    ev.stage_end(True, getattr(be, "libs_label", "libtotk_ohos.so / libtotk_guest.so"))
     ev.stage("打包 HAP", "签名并审计")
     from . import icon as icons
     icons.extract(title, its, str(keys) if keys else None)   # the game's own icon, else its eShop icon (once; kept)

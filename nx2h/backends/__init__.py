@@ -2,12 +2,14 @@
 the phone with the game data next to it. Stage A wraps the pipelines the two HarmonyOS ports already have."""
 
 BACKENDS = {"totk_v143": "nx2h.backends.totk_v143", "za_202": "nx2h.backends.za_202",
-            "oot_v131072": "nx2h.backends.oot_v131072", "botw_v1114112": "nx2h.backends.botw_v1114112"}
+            "oot_v131072": "nx2h.backends.oot_v131072", "botw_v1114112": "nx2h.backends.botw_v1114112",
+            "botwrecomp": "nx2h.backends.botwrecomp"}
 # what doctor.py checks to know a backend's project is there, and where to get it
 MARKERS = {"totk_v143": ("native-harmonyos/prepare_v143.py", "NativeGames-harmonyos"),
            "za_202": ("native-harmonyos/za/rewrite_za.py", "LZA"),
            "oot_v131072": ("native-harmonyos/oot/rewrite_oot.py", "OOT"),   # as the OOT backend's docs/DESIGN-OOT.md names it
-           "botw_v1114112": ("native-harmonyos/prepare_botw.py", "BOTW")}
+           "botw_v1114112": ("native-harmonyos/prepare_botw.py", "BOTW"),
+           "botwrecomp": ("native-harmonyos/build_hap.ps1", "botwrecomp")}
 
 
 def load(name: str):
@@ -21,6 +23,8 @@ def load(name: str):
         from . import oot_v131072 as m
     elif name == "botw_v1114112":
         from . import botw_v1114112 as m
+    elif name == "botwrecomp":
+        from . import botwrecomp as m
     else:
         raise KeyError(name)
     return m.Backend

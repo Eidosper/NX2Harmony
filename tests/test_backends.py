@@ -102,8 +102,14 @@ class Sources(unittest.TestCase):
                 self.assertRegex(r[name][2], r"^https://github\.com/")
                 self.assertTrue(SHA.fullmatch(r[name][3]), r[name][3])
         for _, folder in MARKERS.values():
-            pin = (B / folder / "native-harmonyos" / "UPSTREAM_PIN").read_text(encoding="utf-8").split()[0].lower()
-            self.assertEqual(pin, r["totk-android"][3], folder)
+            with self.subTest(folder):
+                pin = B / folder / "native-harmonyos" / "UPSTREAM_PIN"
+                if pin.is_file():
+                    self.assertEqual(pin.read_text(encoding="utf-8").split()[0].lower(), r["totk-android"][3], folder)
+                else:
+                    own = B / folder / "UPSTREAM_PIN"
+                    self.assertTrue(own.is_file(), f"{folder}: native-harmonyos/UPSTREAM_PIN or backend UPSTREAM_PIN")
+                    self.assertEqual(own.read_text(encoding="utf-8").split()[0].lower(), r[folder][3], folder)
 
     def test_no_local_path_in_sources(self):
         text = (B / "SOURCES.tsv").read_bytes()

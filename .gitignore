@@ -3,10 +3,9 @@
 /logs/
 /prepared/
 /artifacts/
-# NX2Harmony's own Windows build output and per-PC app data (caches, icons, local settings)
-/_internal/
+# Per-PC app data (caches, icons, local settings). The Windows release files themselves
+# (NX2Harmony.exe, nx2h.exe, _internal/, licenses/) are kept in git so a clone can run directly.
 /data/
-/NX2Harmony.exe
 nx2h.local.json*
 *.keys
 *.keys.*

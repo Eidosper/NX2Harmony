@@ -45,8 +45,12 @@ BLOCKED = [
 ]
 BLOCKED = [(what, re.compile(rx, re.I)) for what, rx in BLOCKED]
 # backends/ (packaging/backend_import.py): a backend's module build file, which holds no signing (check() reads it to
-# be sure), and the prebuilt third-party libraries every backend links (backends/prebuilt-ohos, built from source)
-ALLOWED = [re.compile(r"^backends/[^/]+/entry/build-profile\.json5$"), re.compile(r"^backends/prebuilt-ohos/.+\.a$")]
+# be sure), and the prebuilt third-party libraries every backend links (backends/prebuilt-ohos, built from source).
+# The Windows release beside the repository root is shipped on purpose (README: clone and run); other executables and
+# libraries stay blocked.
+ALLOWED = [re.compile(r"^backends/[^/]+/entry/build-profile\.json5$"), re.compile(r"^backends/prebuilt-ohos/.+\.a$"),
+           re.compile(r"^NX2Harmony\.exe$"), re.compile(r"^nx2h\.exe$"),
+           re.compile(r"^_internal/"), re.compile(r"^licenses/")]
 SIGNING_INSIDE = re.compile(rb'"(storeFile|storePassword|keyPassword|keyAlias|certpath|profile)"\s*:')
 SIGNING = "signing material / 签名材料"
 # what a build in a backend folder leaves in tracked files when it is stopped before it puts them back: a bundle name

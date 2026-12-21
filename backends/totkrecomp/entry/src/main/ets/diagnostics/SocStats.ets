@@ -202,26 +202,32 @@ export class PipeStats {
   bytes: number = 0;
   path: string = '';
   updated: string = '';
+  rt: boolean = false;
 
   summary(): string {
-    if (!this.present) return '尚未生成管线预热缓存：开启「管线预热」并正常游玩一次后写入 cache/pipeline-prewarm.bin。';
+    const name = 'pipeline-prewarm' + (this.rt ? '-rt' : '') + '.bin';
+    if (!this.present) {
+      return '尚未生成管线预热缓存：开启「管线预热」' + (this.rt ? '（当前为光追命名空间）' : '') +
+        '并正常游玩一次后写入 cache/' + name + '。';
+    }
     const kb = Math.max(1, Math.round(this.bytes / 1024));
     return '已缓存：' + kb + ' KB（' + this.path + '，更新于 ' + this.updated + '）';
   }
 }
 
-export function loadPipeStats(filesDir: string): PipeStats {
+export function loadPipeStats(filesDir: string, rt: boolean = false): PipeStats {
   const out = new PipeStats();
-  const paths: string[] = [filesDir + '/cache/pipeline-prewarm.bin', filesDir + '/android/cache/pipeline-prewarm.bin',
-    filesDir + '/android/pipeline-prewarm.bin'];
+  out.rt = rt;
+  const base = 'pipeline-prewarm' + (rt ? '-rt' : '') + '.bin';
+  const rels: string[] = ['files/cache/' + base, 'files/android/cache/' + base, 'files/android/' + base];
+  const paths: string[] = [filesDir + '/cache/' + base, filesDir + '/android/cache/' + base, filesDir + '/android/' + base];
   for (let i = 0; i < paths.length; i++) {
     try {
       if (!fs.accessSync(paths[i])) continue;
       const st = fs.statSync(paths[i]);
       out.present = true;
       out.bytes = st.size;
-      out.path = i === 0 ? 'files/cache/pipeline-prewarm.bin' : i === 1 ? 'files/android/cache/pipeline-prewarm.bin' :
-        'files/android/pipeline-prewarm.bin';
+      out.path = rels[i];
       const d = new Date(st.mtime * 1000);
       const two = (n: number): string => n < 10 ? '0' + n : String(n);
       out.updated = d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()) + ' ' +

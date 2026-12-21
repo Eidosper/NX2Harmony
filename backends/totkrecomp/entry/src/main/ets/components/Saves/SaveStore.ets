@@ -87,6 +87,13 @@ export class SaveStore {
 
   currentSlots(): SaveSlot[] { return SaveStore.slots(this.root(false)); }
 
+  // Absolute path of a slot's progress.sav (the save editor's native core reads/writes this file atomically).
+  progressPath(index: number): string {
+    const root = this.root(false);
+    if (root === undefined) return '';
+    return root + '/slot_' + two(index) + '/progress.sav';
+  }
+
   private static copyTree(src: string, dst: string): number {
     const files = SaveStore.files(src);
     SaveStore.ensureDir(dst);

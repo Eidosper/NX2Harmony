@@ -38,6 +38,11 @@ struct Game {
   @State padCustom: string = '';         // saved custom key centres "mask:x:y;..." (setting pad_layout_custom)
   @State padCustomEnabled: boolean = false; // setting pad_layout === custom
   @State padEditMode: boolean = false;   // dragging keys to reposition them (in-game pad layout editor)
+  @State padEditDirty: boolean = false;
+  @State padSelectedMask: number = 0;
+  @State padSelectedLabel: string = '';
+  private padSnapshot: string = '';
+  private padSnapshotEnabled: boolean = false;
   @State showSettings: boolean = false;
   @State showCheats: boolean = false;
   @State cheats: boolean = false;
@@ -146,29 +151,75 @@ struct Game {
   private onPadMove(data: string): void {
     this.padCustom = data;
     this.padCustomEnabled = true;
-    this.settings.set('pad_layout_custom', data);
-    this.settings.set('pad_layout', 'custom');
+    this.padEditDirty = true;
+    // Do not mutate/save settings while dragging: 取消 restores the snapshot without writing anything, 完成 commits.
+  }
+
+  private beginPadEdit(): void {
+    this.padSnapshot = this.padCustom;
+    this.padSnapshotEnabled = this.padCustomEnabled;
+    this.padEditDirty = false;
+    this.padSelectedMask = 0;
+    this.padSelectedLabel = '';
+    this.padEditMode = true;
+  }
+
+  private commitPadSettings(): void {
+    this.settings.set('pad_layout_custom', this.padCustom);
+    this.settings.set('pad_layout', this.padCustomEnabled ? 'custom' : 'auto');
+    this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide());
   }
 
   private resetPadCustom(): void {
     this.padCustom = '';
     this.padCustomEnabled = false;
-    this.settings.set('pad_layout_custom', '');
-    this.settings.set('pad_layout', 'auto');
-    try { this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide()); } catch (e) {
-      hilog.error(0x4D47, 'NGGame', 'save pad layout: %{public}s', String(e));
+    this.padEditDirty = true;
+    this.padSelectedMask = 0;
+    this.padSelectedLabel = '';
+    this.getUIContext().getPromptAction().showToast({ message: '已恢复默认（点“完成”后保存）' });
+  }
+
+  private resetSelectedPadKey(): void {
+    if (this.padSelectedMask === 0) return;
+    const mask = this.padSelectedMask;
+    const segs: string[] = this.padCustom.split(';');
+    const kept: string[] = [];
+    for (let i = 0; i < segs.length; i++) {
+      const parts = segs[i].split(':');
+      if (parts.length === 3 && Number(parts[0]) !== mask && segs[i].length > 0) kept.push(segs[i]);
     }
-    this.getUIContext().getPromptAction().showToast({ message: '已恢复默认按键位置' });
+    this.padCustom = kept.join(';');
+    this.padCustomEnabled = true;
+    this.padEditDirty = true;
+    this.padSelectedMask = 0;
+    this.padSelectedLabel = '';
+    this.getUIContext().getPromptAction().showToast({ message: '此键已还原默认位置' });
   }
 
   private finishPadEdit(): void {
     this.padEditMode = false;
+    this.padSelectedMask = 0;
+    this.padSelectedLabel = '';
+    if (!this.padEditDirty) {
+      this.getUIContext().getPromptAction().showToast({ message: '没有修改按键位置' });
+      return;
+    }
     try {
-      this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide());
-      this.getUIContext().getPromptAction().showToast({ message: this.padCustomEnabled ? '按键位置已保存' : '按键位置为默认布局' });
+      this.commitPadSettings();
+      this.getUIContext().getPromptAction().showToast({ message: this.padCustomEnabled ? '按键位置已保存' : '已恢复默认布局' });
     } catch (e) {
       hilog.error(0x4D47, 'NGGame', 'finish pad edit: %{public}s', String(e));
     }
+  }
+
+  private cancelPadEdit(): void {
+    this.padCustom = this.padSnapshot;
+    this.padCustomEnabled = this.padSnapshotEnabled;
+    this.padEditDirty = false;
+    this.padEditMode = false;
+    this.padSelectedMask = 0;
+    this.padSelectedLabel = '';
+    this.getUIContext().getPromptAction().showToast({ message: '已取消按键编辑，未保存' });
   }
 
   // Four times a second: the on-screen controls hide while a controller is connected.
@@ -317,17 +368,24 @@ struct Game {
             standard: this.standardPad, padScale: this.padScale,
             customPositions: this.padCustomEnabled || this.padEditMode ? this.padCustom : '',
             editMode: this.padEditMode,
-            onCustomMove: (data: string) => { this.onPadMove(data); } })
+            onCustomMove: (data: string) => { this.onPadMove(data); },
+            onSelectKey: (mask: number, label: string) => {
+              if (this.padEditMode) { this.padSelectedMask = mask; this.padSelectedLabel = label; }
+            } })
             .position({ x: 0, y: 0 })
         }
         if (this.padEditMode) {
-          Row({ space: 10 }) {
-            Text('拖动虚拟按键调整位置（摇杆保持默认）').fontSize(12).fontColor(Ui.text).layoutWeight(1)
+          Row({ space: 6 }) {
+            Text(this.padSelectedLabel.length > 0 ? ('已选：' + this.padSelectedLabel + '（可拖，方向键整组移动）') :
+              '拖动按键调整位置（方向键整组移动，摇杆默认）').fontSize(11).fontColor(Ui.text).layoutWeight(1)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            GameButton({ label: '重置此键', active: this.padSelectedMask !== 0, onTap: () => { this.resetSelectedPadKey(); } })
             GameButton({ label: '恢复默认', onTap: () => { this.resetPadCustom(); } })
+            GameButton({ label: '取消', onTap: () => { this.cancelPadEdit(); } })
             GameButton({ label: '完成', primary: true, onTap: () => { this.finishPadEdit(); } })
           }
-          .width('92%')
-          .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+          .width('95%')
+          .padding({ left: 12, right: 8, top: 8, bottom: 8 })
           .borderRadius(14)
           .backgroundColor(alpha(Ui.bg2, 0.92))
           .border({ width: 1.2, color: alpha(GameProfile.accent, 0.6) })
@@ -361,7 +419,7 @@ struct Game {
           },
           onEditPad: () => {
             this.menuOpen = false;
-            this.padEditMode = true;
+            this.beginPadEdit();
           },
           onTouchMode: () => {
             this.touchMode = this.touchMode === 'auto' ? 'show' : this.touchMode === 'show' ? 'hide' : 'auto';

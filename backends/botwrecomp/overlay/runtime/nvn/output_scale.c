@@ -44,7 +44,7 @@ static double g_dyn_last_raise = -100;
 // we read them once here so the upstream settings parser stays untouched:
 //   render_max_height  = 720 | 900 | 1080 | 1440 | 2160 | -1 (1/2 native; 3D scene target)
 //   resolution_dynamic = 0 | 1                    (1: scale between 50% and 100% of render_max_height)
-//   output_height      = 0 | 540 | 720 | 900 | 1080 | 1440 | 2160 | -1 (0: fit screen, capped at 2K = 1440 lines;
+//   output_height      = 0 | 540 | 720 | 900 | 1080 | 1440 | 2160 | -1 (0: fit screen at native resolution, no 2K cap;
 //                        -1: 1/2 native; 2160: 4K, preview only)
 //   quality_preview    = 0 | 1                    (1: unlock 4K and supersampling; 0: clamp both to safe values)
 //   supersample        = 100 | 125 | 150 | 200    (3D scene supersampling percent on top of render_max_height; preview only)
@@ -128,7 +128,7 @@ static void oh_res_load(void) {
     else if (g_oh_out_h == 1440) snprintf(out_s, sizeof out_s, "2K 1440p");
     else if (g_oh_out_h == 2160) snprintf(out_s, sizeof out_s, "4K 2160p");
     else if (g_oh_out_h > 0) snprintf(out_s, sizeof out_s, "%dp capped", g_oh_out_h);
-    else snprintf(out_s, sizeof out_s, "auto (<=1440p)");
+    else snprintf(out_s, sizeof out_s, "auto (fit screen native)");
     LOG("[res] launcher: scene max %s, %s, output %s, quality_preview %s, supersample %d%%\n", max_s,
         g_oh_dyn ? "dynamic 50-100%" : "fixed", out_s, g_oh_preview ? "on" : "off", g_oh_ssaa);
 }
@@ -189,12 +189,32 @@ void ohos_output_scale_last(int *out_w, int *out_h, int *scene_w, int *scene_h) 
     if (scene_h) *scene_h = atomic_load_explicit(&g_last_sh, memory_order_relaxed);
 }
 
+// Handheld mode (launcher console_mode=handheld -> LARECOMP_HANDHELD=1) reports 1280x720 to the game: its final
+// image and layout are 1280x720, while docked uses 1920x1080 and a 1600x900 3D scene. The output/scene scales below
+// are multipliers on those game-logical sizes; these helpers keep the 16:9 box, resolution caps and 1/2-native math
+// in real screen lines in both modes.
+static bool ohos_handheld(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_HANDHELD");
+        v = e && atoi(e) == 1;
+    }
+    return v != 0;
+}
+
 void output_scale(double dw, double dh, bool reshape_allowed, double now, double gpu_ms, OutScale *o) {
     if (!(dw > 0 && dh > 0 && isfinite(dw) && isfinite(dh))) {
         *o = (OutScale){.sx = 0.1, .sy = 0.1, .scene_sx = 0.1, .scene_sy = 0.1, .shape = 1.0};
         return;
     }
-    double fit = fmin(dw / 1920.0, dh / 1080.0);   // the non-expanded 16:9 picture's fit scale
+    double fit = fmin(dw / 1920.0, dh / 1080.0);   // the non-expanded 16:9 picture's fit scale (for a 1920x1080 box)
+    // Game-logical sizes: docked final 1920x1080 / scene 1600x900, handheld final 1280x720 / scene 1280x720.
+    bool handheld = ohos_handheld();
+    double out_logical_w = handheld ? 1280.0 : 1920.0;
+    double out_logical_h = handheld ? 720.0 : 1080.0;
+    double scene_logical_w = handheld ? 1280.0 : 1600.0;
+    double scene_logical_h = handheld ? 720.0 : 900.0;
+    double out_fit = fmin(dw / out_logical_w, dh / out_logical_h);  // 1.5 * fit in handheld, same 16:9 box
     static bool env_init;
     static double forced, wide_test;
     static double exp_last_shape = -2.0, exp_last_dw, exp_last_dh;
@@ -210,6 +230,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         double ww = fmin(dw, dh * 16.0 / 9.0 * wide_test), wh = ww / (16.0 / 9.0 * wide_test);
         ox = (dw - ww) / 2, oy = (dh - wh) / 2, dw = ww, dh = wh;
         fit = fmin(dw / 1920.0, dh / 1080.0);
+        out_fit = fmin(dw / out_logical_w, dh / out_logical_h);
     }
     double shape = (dw / dh) / (16.0 / 9.0);
     // Unlocked ("扩大视野"): the bars the non-expanded 16:9 box would have tell the expansion axis:
@@ -234,9 +255,10 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
             dw, dh, 1080.0 * fit, expand_h ? "bars left/right" : expand_v ? "bars top/bottom" : "no bars",
             half_base_lines, half_canvas_lines);
     }
-    // the final image: base 16:9 picture at fit (then capped to Output resolution's 16:9 lines), then expanded.
-    double base_scale = fmax(fit, 0.1);
-    double base_height = base_scale * 1080.0;
+    // the final image: base 16:9 picture at the window's fit (then capped to Output resolution's 16:9 lines), then
+    // expanded. `base_scale` multiplies the game's logical output size (1920x1080 docked, 1280x720 handheld).
+    double base_scale = fmax(out_fit, 0.1);
+    double base_height = out_logical_h * base_scale;  // real 16:9 picture lines (= 1080 * fit in both modes)
     bool out_auto = false;
     {   // Video tab "Output resolution" (g_settings.out_lines): the 16:9 base picture at most that many lines; the
         // expanded strip is extra. Scaled up to the window when presented. (LARECOMP_OUT_LINES=<n> for tests: the same,
@@ -248,10 +270,10 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         if (env_lines > 0) {
             out_lines = env_lines;
         } else if (g_oh_valid) {
-            // Launcher output height (0 = fit screen but at most 2K / 1440 lines; -1 = 1/2 native; >0 = that many
+            // Launcher output height (0 = fit screen at native resolution, no 2K cap; -1 = 1/2 native; >0 = that many
             // base 16:9 lines).
             out_auto = g_oh_out_h == 0;
-            out_lines = g_oh_out_h == -1 ? half_base_lines : g_oh_out_h > 0 ? (double)g_oh_out_h : 1440.0;
+            out_lines = g_oh_out_h == -1 ? half_base_lines : g_oh_out_h > 0 ? (double)g_oh_out_h : 0.0;
         } else {
             out_auto = g_settings.out_lines == OUT_AUTO;  // (Auto: 1080 lines at most)
             // Auto with RAM saving on (vulkan/exec.c vk_low_ram - the weak devices): 720. On a Galaxy Tab A9+ (Adreno
@@ -266,37 +288,38 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
             // 画质预览: an explicit 4K (or >window) output really renders the final image at that size and lets the
             // present pass scale it down to the window (supersampled final image/HUD); normal modes remain capped to
             // the window's fit so they never waste GPU on a larger-than-screen final image.
-            base_scale = out_lines / 1080.0;
+            base_scale = out_lines / out_logical_h;
         }
     }
     double sx = base_scale * (expand_h ? shape : 1.0);
     double sy = base_scale / (expand_v ? shape : 1.0);
-    double cap = fmin(MAX_TEX / (1920.0 * sx), MAX_TEX / (1080.0 * sy));
+    double cap = fmin(MAX_TEX / (out_logical_w * sx), MAX_TEX / (out_logical_h * sy));
     if (cap < 1.0) { sx *= cap; sy *= cap; }
     o->sx = sx; o->sy = sy; o->shape = shape;
-    // the 3D scene, in units of its own 900 lines: the 16:9 base picture's size (Match display / N times the
-    // Switch's), then expanded along the bar axis.
+    // The 3D scene, in real screen lines of the mode's logical scene (900 docked, 720 handheld): the 16:9 base
+    // picture's size (Match display / N times the Switch's), then expanded along the bar axis.
     double hs_base;
     int mode = g_settings.res_mode;
     if (forced > 0) {
         // test override: the scene's expanded height is 900 x forced (so the base is smaller on a tall window)
-        hs_base = forced * (expand_v ? shape : 1.0);
+        hs_base = forced * (scene_logical_h / 900.0) * (expand_v ? shape : 1.0);
     } else if (g_oh_valid) {
         // Exact target height from the launcher: fixed locks the 16:9 base; dynamic lowers it from the same maximum to
         // 50% (e.g. 2K base: 720p .. 1440p, plus the expansion strip on narrow/wide windows). render_max_height is in
-        // real screen lines; hs_base is in 900-line 16:9 units; -1 is the "1/2 native" value from this window above.
+        // real screen lines; hs_base is a multiplier on the logical scene height; -1 is the "1/2 native" value from
+        // this window above.
         double base_lines = g_oh_max_h == -1 ? half_base_lines : (double)g_oh_max_h;
-        double target = base_lines / SCENE_LINES;
+        double target = base_lines / scene_logical_h;
         double ss = g_oh_ssaa / 100.0;  // (1.0 unless 画质预览's supersampling is on)
         if (g_oh_dyn) { dyn_update(now, gpu_ms); hs_base = target * g_dyn * ss; }
         else hs_base = target * ss;
     } else if (mode >= 1 && mode <= 8) {
-        hs_base = mode;
+        hs_base = mode * (scene_logical_h / 900.0);
     } else {
-        hs_base = base_scale * 1080.0 / SCENE_LINES;  // Match display
+        hs_base = base_scale * out_logical_h / scene_logical_h;  // Match display
         // (Auto output: the shares below are of the screen's lines, as they were before it - only the final image is
         // smaller - and at most the scene's size in it: 50% on a 1440-line screen stays 720 lines, 75% is 1080)
-        double base = out_auto ? fmax(fit, 0.1) * 1080.0 / SCENE_LINES : hs_base, share = 1.0;
+        double base = out_auto ? fmax(fit, 0.1) * 1080.0 / scene_logical_h : hs_base, share = 1.0;
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
         else if (mode == RES_Q75) share = 0.75;
         else if (mode == RES_Q25) share = 0.25;
@@ -306,23 +329,23 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     hs_base = fmax(hs_base, 0.1);
     o->scene_sx = hs_base * (expand_h ? shape : 1.0);
     o->scene_sy = hs_base / (expand_v ? shape : 1.0);
-    double scap = fmin(MAX_TEX / (1920.0 * o->scene_sx), MAX_TEX / (1080.0 * o->scene_sy));
+    double scap = fmin(MAX_TEX / (scene_logical_w * o->scene_sx), MAX_TEX / (scene_logical_h * o->scene_sy));
     if (scap < 1.0) { o->scene_sx *= scap; o->scene_sy *= scap; }
     if (g_oh_valid && g_oh_ssaa != 100) {
         static int ss_logged;
         if (ss_logged != g_oh_ssaa) {
             ss_logged = g_oh_ssaa;
-            LOG("[res] supersample %d%%: scene %.0fx%.0f\n", g_oh_ssaa, 1600.0 * o->scene_sx,
-                900.0 * o->scene_sy);
+            LOG("[res] supersample %d%%: scene %.0fx%.0f\n", g_oh_ssaa, scene_logical_w * o->scene_sx,
+                scene_logical_h * o->scene_sy);
         }
     }
     if (reshape) {
         if (fabs(shape - exp_last_shape) > 0.001 || dw != exp_last_dw || dh != exp_last_dh) {
             exp_last_shape = shape; exp_last_dw = dw; exp_last_dh = dh;
-            LOG("[expand] window %.0fx%.0f: base 16:9 %.0fx%.0f, bars %s -> %s FOV (shape %.3f), render %.0fx%.0f, scene %.0fx%.0f\n",
+            LOG("[expand] window %.0fx%.0f: base 16:9 %.0fx%.0f, bars %s -> %s FOV (shape %.3f), render %.0fx%.0f, scene %.0fx%.0f%s\n",
                 dw, dh, 1920.0 * fit, 1080.0 * fit, expand_h ? "left/right" : "top/bottom",
-                expand_h ? "horizontal" : "vertical", shape, 1920.0 * o->sx, 1080.0 * o->sy,
-                1600.0 * o->scene_sx, 900.0 * o->scene_sy);
+                expand_h ? "horizontal" : "vertical", shape, out_logical_w * o->sx, out_logical_h * o->sy,
+                scene_logical_w * o->scene_sx, scene_logical_h * o->scene_sy, handheld ? " [handheld]" : "");
         }
     } else {
         exp_last_shape = -2.0;
@@ -331,8 +354,8 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     if (reshape) { o->vw = dw; o->vh = dh; }
     else { o->vw = 1920.0 * fit; o->vh = 1080.0 * fit; }
     o->vx = ox + (dw - o->vw) / 2; o->vy = oy + (dh - o->vh) / 2;
-    atomic_store_explicit(&g_last_ow, (int)lround(1920.0 * o->sx), memory_order_relaxed);
-    atomic_store_explicit(&g_last_oh, (int)lround(1080.0 * o->sy), memory_order_relaxed);
-    atomic_store_explicit(&g_last_sw, (int)lround(1600.0 * o->scene_sx), memory_order_relaxed);
-    atomic_store_explicit(&g_last_sh, (int)lround(900.0 * o->scene_sy), memory_order_relaxed);
+    atomic_store_explicit(&g_last_ow, (int)lround(out_logical_w * o->sx), memory_order_relaxed);
+    atomic_store_explicit(&g_last_oh, (int)lround(out_logical_h * o->sy), memory_order_relaxed);
+    atomic_store_explicit(&g_last_sw, (int)lround(scene_logical_w * o->scene_sx), memory_order_relaxed);
+    atomic_store_explicit(&g_last_sh, (int)lround(scene_logical_h * o->scene_sy), memory_order_relaxed);
 }

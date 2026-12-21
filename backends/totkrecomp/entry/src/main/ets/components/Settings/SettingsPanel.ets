@@ -192,7 +192,7 @@ export struct SettingsPanel {
   private refreshPipe(): void {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      this.pipe = loadPipeStats(context.filesDir);
+      this.pipe = loadPipeStats(context.filesDir, this.seedModeRt());
     } catch (e) {
       // (keep the last shown stats)
     }
@@ -652,7 +652,7 @@ export struct SettingsPanel {
   private pipeCard() {
     Column() {
       Row() {
-        Text('管线预热缓存（pipeline-prewarm）').fontSize(15).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
+        Text('管线预热缓存（' + (this.seedModeRt() ? 'pipeline-prewarm-rt' : 'pipeline-prewarm') + '）').fontSize(15).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
         Blank()
         Text(this.pipe.present ? '已有缓存' : '无缓存')
           .fontSize(11).fontWeight(FontWeight.Medium)
@@ -661,7 +661,7 @@ export struct SettingsPanel {
           .borderRadius(7)
           .backgroundColor(alpha(this.pipe.present ? Ui.ok : Ui.text3, 0.14))
       }.width('100%')
-      Text('开启「管线预热」后，运行时把已录制的图形管线清单缓存到本地（cache/pipeline-prewarm.bin）；读盘阶段按 65536 槽哈希桶索引预建这些管线，缩短进图后的首次卡顿。设备绑定缓存随驱动/GPU 变化失效；可分享的种子与统计见下方「管线种子」卡片。')
+      Text('开启「管线预热」后，运行时把已录制的图形管线清单缓存到本地（cache/pipeline-prewarm' + (this.seedModeRt() ? '-rt' : '') + '.bin，按当前「光线追踪」开关选择命名空间）；读盘阶段按 65536 槽哈希桶索引预建这些管线，缩短进图后的首次卡顿。设备绑定缓存随驱动/GPU 变化失效；可分享的种子与统计见下方「管线种子」卡片。')
         .fontSize(11).fontColor(Ui.text3).lineHeight(17).margin({ top: 4 })
       Text(this.pipeSummary()).fontSize(11).fontColor(Ui.text2).lineHeight(17).margin({ top: 4 })
       GameButton({ label: '刷新缓存信息', badgeName: 'gauge', onTap: () => { this.refreshPipe(); } })

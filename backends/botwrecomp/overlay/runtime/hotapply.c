@@ -13,6 +13,7 @@
 #include "settings.h"
 #include "rt.h"
 #include "ohos_hdr.h"
+#include "ohos_rt.h"
 
 extern void ohos_output_scale_reload(void);
 
@@ -52,6 +53,10 @@ static int fps_mode_of(const char *v) {
 }
 
 static bool bool_of(const char *v) { return atoi(v) != 0; }
+
+static bool truthy_of(const char *v) {
+    return !strcasecmp(v, "1") || !strcasecmp(v, "on") || !strcasecmp(v, "true") || !strcasecmp(v, "yes");
+}
 
 // Returns the number of runtime settings actually changed. Safe to call before the runtime is running (it just
 // updates the globals; the next start rereads the same files anyway).
@@ -128,6 +133,10 @@ int ohos_hot_apply_settings(void) {
         g_settings.lut_enabled = strcmp(v, "on") == 0 || strcmp(v, "1") == 0 || strcmp(v, "true") == 0;
         applied++;
     }
+    if (ini_get(ini, "lut_strength", v, sizeof v)) {
+        g_settings.lut_strength = fminf(fmaxf((float)atof(v), 0.0f), 1.0f);
+        applied++;
+    }
     if (ini_get(ini, "antialias", v, sizeof v)) {
         g_settings.antialias = strcmp(v, "smaa") == 0 ? AA_SMAA : strcmp(v, "fxaa") == 0 ? AA_FXAA : AA_OFF;
         applied++;
@@ -155,6 +164,21 @@ int ohos_hot_apply_settings(void) {
         float dz = (float)atof(v);
         g_settings.stick_deadzone = fminf(fmaxf(dz, 0.0f), 0.4f);
         applied++;
+    }
+
+    // Ray tracing live switch: turning RT OFF takes effect immediately on the next frame (all RT hooks are gated on
+    // ohos_rt_requested / ohos_rt_effective now). Turning RT ON in a running session still prefers a restart so the
+    // RT pipeline-seed namespace (pipeline-*-rt) is selected at startup; the launcher's RayTrace card does that.
+    if (!getenv("BOTW_RAYTRACING") && ini_get(launch, "raytracing", v, sizeof v)) {
+        bool want = truthy_of(v);
+        bool cur = ohos_rt_requested();
+        if (!want && cur) {
+            ohos_rt_set_requested(false);
+            LOG("[hotapply] raytracing = off (live disable; RT passes stop next frame)\n");
+            applied++;
+        } else if (want && !cur) {
+            LOG("[hotapply] raytracing = on requested; needs \"apply and restart\" to rebuild RT pipelines/seed namespace\n");
+        }
     }
 
     // Resolution / dynamic resolution / output: reread botwrecomp_launcher.ini on the render thread next frame.

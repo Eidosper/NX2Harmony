@@ -527,6 +527,130 @@ napi_value CheatVmReload(napi_env env, napi_callback_info) {
     fn();
     return BoolVal(env, true);
 }
+// ---- OHOS in-process memory scanner (runtime/ohos_memscan.c; solo world only, executed on the game thread)
+napi_value MemScanStart(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value a[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 4) return BoolVal(env, false);
+    int32_t type = 0, mode = 0;
+    double v1 = 0, v2 = 0;
+    napi_get_value_int32(env, a[0], &type);
+    napi_get_value_int32(env, a[1], &mode);
+    napi_get_value_double(env, a[2], &v1);
+    napi_get_value_double(env, a[3], &v2);
+    using Fn = int (*)(int, int, double, double);
+    Fn fn = RuntimeSym<Fn>("ohos_memscan_start");
+    return BoolVal(env, fn ? fn(type, mode, v1, v2) != 0 : false);
+}
+
+napi_value MemScanNext(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value a[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 3) return BoolVal(env, false);
+    int32_t mode = 0;
+    double v1 = 0, v2 = 0;
+    napi_get_value_int32(env, a[0], &mode);
+    napi_get_value_double(env, a[1], &v1);
+    napi_get_value_double(env, a[2], &v2);
+    using Fn = int (*)(int, double, double);
+    Fn fn = RuntimeSym<Fn>("ohos_memscan_next");
+    return BoolVal(env, fn ? fn(mode, v1, v2) != 0 : false);
+}
+
+napi_value MemScanStatus(napi_env env, napi_callback_info) {
+    using Fn = int (*)(int *, int *, int *, char *, int);
+    Fn fn = RuntimeSym<Fn>("ohos_memscan_status");
+    int scanning = 0, count = 0, pct = 0;
+    char msg[128] = "";
+    if (fn) fn(&scanning, &count, &pct, msg, (int)sizeof msg);
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    napi_set_named_property(env, obj, "scanning", BoolVal(env, scanning != 0));
+    napi_set_named_property(env, obj, "count", Num(env, count));
+    napi_set_named_property(env, obj, "pct", Num(env, pct));
+    napi_set_named_property(env, obj, "message", MakeString(env, msg));
+    return obj;
+}
+
+napi_value MemScanGet(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value a[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 1) return BoolVal(env, false);
+    int32_t index = 0;
+    napi_get_value_int32(env, a[0], &index);
+    using Fn = int (*)(int, uint64_t *, double *, int *, int *);
+    Fn fn = RuntimeSym<Fn>("ohos_memscan_get");
+    uint64_t addr = 0; double value = 0; int type = 0, frozen = 0;
+    if (!fn || !fn(index, &addr, &value, &type, &frozen)) return BoolVal(env, false);
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    napi_set_named_property(env, obj, "index", Num(env, index));
+    napi_set_named_property(env, obj, "addr", Num(env, (double)addr));
+    napi_set_named_property(env, obj, "value", Num(env, value));
+    napi_set_named_property(env, obj, "type", Num(env, type));
+    napi_set_named_property(env, obj, "frozen", BoolVal(env, frozen != 0));
+    return obj;
+}
+
+napi_value MemScanSet(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value a[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 3) return BoolVal(env, false);
+    int32_t index = 0, mode = 0; double value = 0;
+    napi_get_value_int32(env, a[0], &index);
+    napi_get_value_double(env, a[1], &value);
+    napi_get_value_int32(env, a[2], &mode);
+    using Fn = int (*)(int, double, int);
+    Fn fn = RuntimeSym<Fn>("ohos_memscan_set");
+    return BoolVal(env, fn ? fn(index, value, mode) != 0 : false);
+}
+
+// One bridge call returns up to `limit` candidates as an array (avoids repeated dlsym/property setup per row).
+napi_value MemScanList(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value a[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    int32_t limit = 24;
+    if (argc >= 1) napi_get_value_int32(env, a[0], &limit);
+    if (limit < 0) limit = 0;
+    if (limit > 256) limit = 256;
+    using CountFn = int (*)(int *, int *, int *, char *, int);
+    CountFn status = RuntimeSym<CountFn>("ohos_memscan_status");
+    using GetFn = int (*)(int, uint64_t *, double *, int *, int *);
+    GetFn get = RuntimeSym<GetFn>("ohos_memscan_get");
+    int scanning = 0, count = 0, pct = 0; char msg[8] = "";
+    if (status) status(&scanning, &count, &pct, msg, (int)sizeof msg);
+    if (!get || scanning || count < 0) count = 0;
+    if (count > limit) count = limit;
+    napi_value arr = nullptr;
+    napi_create_array(env, &arr);
+    uint32_t out = 0;
+    for (int i = 0; i < count; i++) {
+        uint64_t addr = 0; double value = 0; int type = 0, frozen = 0;
+        if (!get(i, &addr, &value, &type, &frozen)) continue;
+        napi_value obj = nullptr;
+        napi_create_object(env, &obj);
+        napi_set_named_property(env, obj, "index", Num(env, i));
+        napi_set_named_property(env, obj, "addr", Num(env, (double)addr));
+        napi_set_named_property(env, obj, "value", Num(env, value));
+        napi_set_named_property(env, obj, "type", Num(env, type));
+        napi_set_named_property(env, obj, "frozen", BoolVal(env, frozen != 0));
+        napi_set_element(env, arr, out++, obj);
+    }
+    return arr;
+}
+
+napi_value MemScanClear(napi_env env, napi_callback_info) {
+    using Fn = void (*)(void);
+    Fn fn = RuntimeSym<Fn>("ohos_memscan_clear");
+    if (fn) fn();
+    return BoolVal(env, fn != nullptr);
+}
+
 napi_value OnTextInput(napi_env env, napi_callback_info) { return BoolVal(env, false); }
 napi_value TextInputDone(napi_env env, napi_callback_info) { return BoolVal(env, false); }
 
@@ -566,6 +690,13 @@ napi_value Init(napi_env env, napi_value exports) {
         {"cheatVmStatus", nullptr, CheatVmStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cheatVmSet", nullptr, CheatVmSet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cheatVmReload", nullptr, CheatVmReload, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanStart", nullptr, MemScanStart, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanNext", nullptr, MemScanNext, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanStatus", nullptr, MemScanStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanGet", nullptr, MemScanGet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanList", nullptr, MemScanList, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanSet", nullptr, MemScanSet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memScanClear", nullptr, MemScanClear, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof desc / sizeof *desc, desc);
     return exports;

@@ -13,6 +13,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PhoneControls } from '../components/Controls/PhoneControls';
 import { TotkSettings, capabilityClampNotice } from '../components/Settings/SettingsModel';
 import { SettingsPanel } from '../components/Settings/SettingsPanel';
+import { CheatsPanel } from '../components/Cheats/CheatsPanel';
 import { LoadingOverlay, BootTracker, FRAMES_TO_SHOW } from '../components/Loading/LoadingOverlay';
 import { GameMenu } from '../components/Menu/GameMenu';
 import { screenLongSide, screenShortSide, screenMaxRefreshHz, runtimeGameVersion, logDisplayHdr, logDisplayRefresh } from '../common/Device';
@@ -43,6 +44,8 @@ struct Game {
   @State perfSolid: boolean = false;
   private perfSolidTimer: number = -1;
   @State showSettings: boolean = false;
+  @State showCheats: boolean = false;
+  @State cheatActive: number = 0;
   @State menuOpen: boolean = false;
   @State settingsGroup: string = '性能';
   @State settingsFocusTick: number = 0;
@@ -186,6 +189,13 @@ struct Game {
     this.updateTouch();
   }
 
+  // Keeps the pause menu's "N 项开启" badge in sync with the live cheat VM without polling while a panel is open.
+  private refreshCheatBadge(): void {
+    if (this.showCheats || this.showSettings) return;
+    const n = Math.max(0, Math.round(totk.cheatActive()));
+    if (n !== this.cheatActive) this.cheatActive = n;
+  }
+
   // Four times a second until the first picture: the loading screen's stage and progress.
   private checkBoot(): void {
     const s: BootStatus = totk.bootStatus();
@@ -234,7 +244,7 @@ struct Game {
       this.textValue = req.initial;
       this.textAsk = req;
     });
-    this.poll = setInterval(() => { this.checkControllers(); }, 1000);
+    this.poll = setInterval(() => { this.checkControllers(); this.refreshCheatBadge(); }, 1000);
     this.bootPoll = setInterval(() => { this.checkBoot(); }, 250);
     this.checkBoot();
     if (this.perfShown && this.perfPoll < 0) {
@@ -382,6 +392,7 @@ struct Game {
       }
       if (this.menuOpen) {
         GameMenu({ touchMode: this.touchMode, dualStick: this.dualStick, standard: this.standardPad,
+          cheatActive: this.cheatActive,
           onResume: () => { this.menuOpen = false; },
           onSettings: () => {
             this.settings = TotkSettings.load(this.context().filesDir);
@@ -407,6 +418,10 @@ struct Game {
             this.padCustomEnabled = true;
             this.padEditMode = true;
           },
+          onCheats: () => {
+            this.menuOpen = false;
+            this.showCheats = true;
+          },
           onHome: () => { this.goHome(); } })
       }
       if (this.showSettings) {
@@ -418,6 +433,24 @@ struct Game {
               onApply: () => { this.applySettings(); },
               onHotApply: () => { this.applySettingsHot(); },
               onClose: () => { this.showSettings = false; } })
+          }
+          .width('88%').height('92%')
+          .padding(14)
+          .backgroundColor(alpha(Ui.bg2, 0.97))
+          .borderRadius({ topLeft: 24, bottomRight: 24, topRight: 8, bottomLeft: 8 })
+          .border({ width: 1.5, color: alpha(GameProfile.accent, 0.5) })
+        }.width('100%').height('100%')
+      }
+      if (this.showCheats) {
+        Stack() {
+          Column().width('100%').height('100%').backgroundColor('#A6000000')
+          Column() {
+            CheatsPanel({
+              onClose: () => {
+                this.showCheats = false;
+                this.cheatActive = Math.max(0, Math.round(totk.cheatActive()));
+              }
+            })
           }
           .width('88%').height('92%')
           .padding(14)

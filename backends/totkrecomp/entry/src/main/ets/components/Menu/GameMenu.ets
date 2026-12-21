@@ -48,6 +48,7 @@ export struct GameMenu {
   @Prop touchMode: string = 'auto';
   @Prop dualStick: boolean = false;
   @Prop standard: boolean = false;
+  @Prop cheatActive: number = 0;
   @State private shown: boolean = false;
   @State private resumePressed: boolean = false;
   onResume: () => void = () => {};
@@ -56,6 +57,7 @@ export struct GameMenu {
   onToggleLook: () => void = () => {};
   onLayout: () => void = () => {};
   onEditPad: () => void = () => {};
+  onCheats: () => void = () => {};
   onHome: () => void = () => {};
 
   aboutToAppear(): void {
@@ -103,6 +105,9 @@ export struct GameMenu {
         }.width('100%')
         Row({ space: 10 }) {
           MenuTile({ badgeName: 'controller', label: '按键位置', value: '拖动自定义', onTap: () => { this.onEditPad(); } })
+          MenuTile({ badgeName: 'sparkle', label: '金手指',
+            value: this.cheatActive > 0 ? this.cheatActive + ' 项开启' : '实时热补丁 / 默认关闭',
+            onTap: () => { this.onCheats(); } })
         }.width('100%')
         Row({ space: 10 }) {
           MenuTile({ badgeName: this.dualStick ? 'sticks' : 'look', label: '视角操作', value: this.dualStick ? '双摇杆' : '划屏',

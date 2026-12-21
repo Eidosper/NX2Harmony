@@ -91,6 +91,28 @@ typedef VkResult(VKAPI_PTR *PFN_OhosXegCreateRTVisibleMask)(VkDevice, const void
 typedef VkResult(VKAPI_PTR *PFN_OhosXegCmdRenderRTVisibleMask)(VkCommandBuffer, OhosXegRTVisibleMask, const void *);
 typedef void(VKAPI_PTR *PFN_OhosXegDestroyRTVisibleMask)(OhosXegRTVisibleMask);
 
+// ---- XEG RTReflection ABI (xeg_vulkan_rt_reflection.h; local so volk stays isolated here) ----
+typedef void *OhosXegRTReflection;
+typedef struct OhosXegRTReflectionCreateInfo {
+    int sType;  // XEG_STRUCTURE_TYPE_RT_REFLECTION_CREATE_INFO = 2
+    const void *pNext;
+    VkExtent2D renderSize;
+    bool enableFastTrace;
+} OhosXegRTReflectionCreateInfo;
+typedef struct OhosXegRTReflectionDescription {
+    int sType;  // XEG_STRUCTURE_TYPE_RT_REFLECTION_DESCRIPTION = 3
+    const void *pNext;
+    VkImageView inputRayOriginImage;
+    VkImageView inputRayDirectionImage;
+    VkImageView outputReflectionInfoImage;
+    VkAccelerationStructureKHR accelerationStructure;
+    float rayMin, rayMax;
+    uint32_t reflectionCullMask;  // upper 24 bits rayFlags, lower 8 bits cullMask
+} OhosXegRTReflectionDescription;
+typedef VkResult(VKAPI_PTR *PFN_OhosXegCreateRTReflection)(VkDevice, const void *, OhosXegRTReflection *);
+typedef VkResult(VKAPI_PTR *PFN_OhosXegCmdRenderRTReflection)(VkCommandBuffer, OhosXegRTReflection, const void *);
+typedef void(VKAPI_PTR *PFN_OhosXegDestroyRTReflection)(OhosXegRTReflection);
+
 // ---- tunables (ini / env read in ohos_rt.c; these are fixed memory budget knobs) ----
 #define RT_CAP_MAX_MESHES 2048u
 #define RT_CAP_HASH_SIZE 8192u
@@ -111,6 +133,21 @@ typedef struct RtSlot {
     OhosXegRTVisibleMask xeg;
     uint64_t mask_frame;
     uint64_t last_use;
+
+    // RT-P3 reflection resources (lazy, only allocated when rt_reflection_strength > 0)
+    VkFormat mat_fmt;
+    uint32_t mat_w, mat_h;
+    VkImage mat_copy;
+    VmaAllocation mat_alloc;
+    VkImageView mat_view;
+    bool refl_ready;
+    uint32_t refl_w, refl_h;
+    VkImage refl_origin_img, refl_dir_img, refl_hit_img, refl_color_img;
+    VmaAllocation refl_origin_alloc, refl_dir_alloc, refl_hit_alloc, refl_color_alloc;
+    VkImageView refl_origin_view, refl_dir_view, refl_hit_view, refl_color_view;
+    OhosXegRTReflection xeg_refl;
+    bool xeg_refl_failed;
+    uint64_t refl_frame;
 } RtSlot;
 
 typedef struct {
@@ -122,6 +159,7 @@ typedef struct {
     bool have_matrix;
     float clip_to_rt_col[16];   // column-major for GLSL (T(-origin) * inv(M))
     float proj_rel_col[16];     // column-major: M * T(origin)
+    float inv_proj_rel_col[16]; // column-major inverse of proj_rel_col (reflection ray-gen / resolve)
     float cam_rel[3];           // camera center in captured/translated space
 
     VkBuffer cap_buf;
@@ -154,6 +192,16 @@ typedef struct {
     PFN_OhosXegDestroyRTVisibleMask xeg_destroy;
     bool xeg_cmd_failed_logged;
 
+    PFN_OhosXegCreateRTReflection xeg_refl_create;
+    PFN_OhosXegCmdRenderRTReflection xeg_refl_cmd;
+    PFN_OhosXegDestroyRTReflection xeg_refl_destroy;
+    bool xeg_refl_loaded, xeg_refl_failed;
+    bool refl_pipe_tried, refl_pipe_ok;
+    VkDescriptorSetLayout refl_gen_set_layout, refl_res_set_layout;
+    VkPipelineLayout refl_gen_layout, refl_res_layout;
+    VkPipeline refl_gen_pipe, refl_res_pipe;
+    uint64_t refl_frames, refl_failed_logged;
+
     uint32_t frame_count, skipped_draws, capped_draws;
     uint32_t stats_frame_meshes, stats_frame_verts;
     uint64_t stats_bytes_as;
@@ -165,6 +213,7 @@ typedef struct RtMesh {
     bool used, indexed, built;
     uint32_t ivcount, icount, itype;
     uint32_t last_pass;
+    uint32_t last_frame;
     VkAccelerationStructureKHR blas;
     VkBuffer blas_buf;
     VmaAllocation blas_alloc;
@@ -191,6 +240,16 @@ static uint32_t *g_frame_meshes;
 static uint32_t g_nframe;
 static bool g_draw_active;
 static uint32_t g_draw_mesh;
+// Single-RT-per-frame accumulation.  BOTW's main G-buffer is drawn in many RS_SCENE render passes per presented
+// frame; the old code copied the G-buffer and built BLAS/TLAS + called XEG on every pass (10+ times a frame).
+static uint64_t g_frame_id;
+static bool g_frame_started, g_frame_pending, g_mask_prepared;
+static void *g_pend_depth, *g_pend_normal, *g_pend_mat;
+static int g_pend_df, g_pend_nf, g_pend_mf;
+static uint32_t g_pend_dw, g_pend_dh, g_pend_nw, g_pend_nh, g_pend_mw, g_pend_mh;
+static uint32_t g_passes_this_frame, g_passes_logged;
+static RtSlot *g_refl_slot;  // slot whose reflection ray-gen + XEG trace ran this frame
+static uint64_t g_refl_prepared_frame, g_refl_resolved_frame;
 
 // ------------------------------------------------------------------ matrix (row-major doubles)
 static void mat_mul(const double a[16], const double b[16], double o[16]) {
@@ -310,6 +369,8 @@ static void update_matrices(void) {
     for (int r = 0; r < 4; r++)
         prel[r * 4 + 3] = M[r * 4] * C[0] + M[r * 4 + 1] * C[1] + M[r * 4 + 2] * C[2] + M[r * 4 + 3];
     mat_to_col(prel, g.proj_rel_col);
+    double invprel[16];
+    if (mat_inv(prel, invprel)) mat_to_col(invprel, g.inv_proj_rel_col);
     g.cam_rel[0] = g.cam_rel[1] = g.cam_rel[2] = 0.0f;
     g.have_matrix = true;
     if (um_ok_logged++ < 2)
@@ -376,6 +437,13 @@ static bool xeg_load(void) {
         g.xeg_create = NULL, g.xeg_cmd = NULL, g.xeg_destroy = NULL;
         return false;
     }
+    g.xeg_refl_create = (PFN_OhosXegCreateRTReflection)dlsym(lib, "HMS_XEG_CreateRTReflection");
+    g.xeg_refl_cmd = (PFN_OhosXegCmdRenderRTReflection)dlsym(lib, "HMS_XEG_CmdRenderRTReflection");
+    g.xeg_refl_destroy = (PFN_OhosXegDestroyRTReflection)dlsym(lib, "HMS_XEG_DestroyRTReflection");
+    g.xeg_refl_loaded = g.xeg_refl_create && g.xeg_refl_cmd && g.xeg_refl_destroy;
+    RT_LOG("XEG RTReflection symbols: create=%p cmd=%p destroy=%p (loaded=%d)\n", (void *)g.xeg_refl_create,
+           (void *)g.xeg_refl_cmd, (void *)g.xeg_refl_destroy, (int)g.xeg_refl_loaded);
+    if (!g.xeg_refl_loaded) g.xeg_refl_create = NULL, g.xeg_refl_cmd = NULL, g.xeg_refl_destroy = NULL;
     return true;
 }
 
@@ -443,6 +511,204 @@ static void rt_fail(const char *what) {
     RT_LOG("%s; RT disabled for this session\n", g.status);
 }
 
+// ------------------------------------------------------------------ RT-P3 reflection pipelines (water/wet prototype)
+typedef struct RtReflPush {
+    float m[16];       // column-major inverse(proj_rel) for ray-gen, proj_rel for resolve
+    float params[4];   // ray-gen: (in_w, in_h, water_material, wetness 0..1); resolve: (refl_w, refl_h, 0, 0)
+    uint32_t mask[8];  // G-buffer material ID bitmask (IDs 0..255): water = full, rt_wet_materials = wetness scale
+} RtReflPush;
+
+static const char *const kReflGenSrc =
+    "#version 450\n"
+    "layout(local_size_x = 8, local_size_y = 8) in;\n"
+    "layout(binding = 0) uniform sampler2D t_depth;\n"
+    "layout(binding = 1) uniform sampler2D t_normal;\n"
+    "layout(binding = 2) uniform sampler2D t_mat;\n"
+    "layout(binding = 3, rgba32f) uniform writeonly image2D out_origin;\n"
+    "layout(binding = 4, rgba16f) uniform writeonly image2D out_dir;\n"
+    "layout(push_constant) uniform P { mat4 inv_proj; vec4 params; uint mask[8]; } pc;\n"
+    "void main() {\n"
+    "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n"
+    "  ivec2 osz = imageSize(out_origin);\n"
+    "  if (gid.x >= osz.x || gid.y >= osz.y) return;\n"
+    "  ivec2 isz = textureSize(t_depth, 0);\n"
+    "  ivec2 base = min(gid * 4 + ivec2(2), isz - 1);\n"
+    "  vec4 org = vec4(0.0);\n"
+    "  vec4 dir = vec4(0.0);\n"
+    "  float d = texelFetch(t_depth, base, 0).r;\n"
+    "  float mv = texelFetch(t_mat, base, 0).r;\n"
+    "  int mat = int(floor(mv * 255.0 + 0.5));\n"
+    "  uint m = uint(clamp(mat, 0, 255));\n"
+    "  bool selected = ((pc.mask[m >> 5u] >> (m & 31u)) & 1u) != 0u;\n"
+    "  if (d > 0.0 && d < 0.99999 && selected) {\n"
+    "    float coverage = (mat == int(pc.params.z + 0.5)) ? 1.0 : clamp(pc.params.w, 0.0, 1.0);\n"
+    "    vec3 n = texelFetch(t_normal, base, 0).rgb * 2.0 - 1.0;\n"
+    "    if (coverage > 0.001 && length(n) > 0.001) {\n"
+    "      n = normalize(n);\n"
+    "      if (n.y < 0.0) n = -n;\n"
+    "      vec2 uv = (vec2(base) + 0.5) / vec2(isz);\n"
+    "      vec4 clip = vec4(uv * 2.0 - 1.0, d, 1.0);\n"
+    "      vec4 lp = pc.inv_proj * clip;\n"
+    "      if (abs(lp.w) > 1e-6) {\n"
+    "        vec3 p = lp.xyz / lp.w;\n"
+    "        vec3 v = normalize(p);\n"
+    "        vec3 r = reflect(v, n);\n"
+    "        if (r.y < 0.02) r.y = 0.02;\n"
+    "        r = normalize(r);\n"
+    "        org = vec4(p + n * 0.05, coverage);\n"
+    "        dir = vec4(r, 0.0);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  imageStore(out_origin, gid, org);\n"
+    "  imageStore(out_dir, gid, dir);\n"
+    "}\n";
+
+static const char *const kReflResolveSrc =
+    "#version 450\n"
+    "layout(local_size_x = 8, local_size_y = 8) in;\n"
+    "layout(binding = 0) uniform sampler2D t_scene;\n"
+    "layout(binding = 1) uniform usampler2D t_hit;\n"
+    "layout(binding = 2) uniform sampler2D t_origin;\n"
+    "layout(binding = 3) uniform sampler2D t_dir;\n"
+    "layout(binding = 4, rgba16f) uniform writeonly image2D out_color;\n"
+    "layout(push_constant) uniform P { mat4 proj_rel; vec4 params; uint mask[8]; } pc;\n"
+    "void main() {\n"
+    "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n"
+    "  ivec2 osz = imageSize(out_color);\n"
+    "  if (gid.x >= osz.x || gid.y >= osz.y) return;\n"
+    "  vec4 org = texelFetch(t_origin, gid, 0);\n"
+    "  float cov = clamp(org.a, 0.0, 1.0);\n"
+    "  if (cov <= 0.0001) { imageStore(out_color, gid, vec4(0.0)); return; }\n"
+    "  vec2 self_uv = (vec2(gid) + 0.5) / vec2(osz);\n"
+    "  vec3 fallback = texture(t_scene, self_uv).rgb;\n"
+    "  uvec4 h = texelFetch(t_hit, gid, 0);\n"
+    "  uint miss = h.x & 1u;\n"
+    "  float hitT = uintBitsToFloat(h.w);\n"
+    "  vec3 dir = texelFetch(t_dir, gid, 0).xyz;\n"
+    "  if (miss != 0u || !(hitT > 0.0) || hitT > 120.0) { imageStore(out_color, gid, vec4(fallback, cov)); return; }\n"
+    "  vec3 hp = org.xyz + dir * hitT;\n"
+    "  vec4 clip = pc.proj_rel * vec4(hp, 1.0);\n"
+    "  if (!(clip.w > 1e-5)) { imageStore(out_color, gid, vec4(fallback, cov)); return; }\n"
+    "  vec2 uv = clip.xy / clip.w * 0.5 + 0.5;\n"
+    "  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { imageStore(out_color, gid, vec4(fallback, cov)); return; }\n"
+    "  vec3 c = texture(t_scene, uv).rgb;\n"
+    "  imageStore(out_color, gid, vec4(c, cov));\n"
+    "}\n";
+
+static bool mat_fmt_supported(VkFormat f) {
+    return f == VK_FORMAT_R8_UNORM || f == VK_FORMAT_R8G8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+static VkDescriptorSetLayout refl_make_set_layout(int ntex, int nstorage) {
+    VkDescriptorSetLayoutBinding b[8];
+    int n = 0;
+    for (int i = 0; i < ntex; i++)
+        b[n++] = (VkDescriptorSetLayoutBinding){(uint32_t)i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                                VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    for (int i = 0; i < nstorage; i++)
+        b[n++] = (VkDescriptorSetLayoutBinding){(uint32_t)(ntex + i), VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                                VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .bindingCount = (uint32_t)n, .pBindings = b};
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &dsl) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return dsl;
+}
+
+static VkPipelineLayout refl_make_pipeline_layout(VkDescriptorSetLayout dsl) {
+    VkPushConstantRange r = {VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof(RtReflPush)};
+    VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                     .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &pl) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return pl;
+}
+
+static VkPipeline refl_make_pipeline(const char *src, VkPipelineLayout layout, const char *name) {
+    VkShaderModule mod = vk_compile_glsl(src, STAGE_COMPUTE, name);
+    if (!mod) { RT_LOG("reflection compute shader %s failed to compile\n", name); return VK_NULL_HANDLE; }
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main"},
+                                      .layout = layout};
+    VkPipeline p = VK_NULL_HANDLE;
+    VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &p);
+    vkDestroyShaderModule(g_vk.dev, mod, NULL);
+    if (r != VK_SUCCESS) { RT_LOG("reflection compute pipeline %s failed: %d\n", name, (int)r); return VK_NULL_HANDLE; }
+    return p;
+}
+
+static bool refl_pipelines_init(void) {
+    if (g.refl_pipe_tried) return g.refl_pipe_ok;
+    g.refl_pipe_tried = true;
+    g.refl_gen_set_layout = refl_make_set_layout(3, 2);  // depth, normal, material -> origin, direction
+    g.refl_res_set_layout = refl_make_set_layout(4, 1);  // scene, hit, origin, direction -> color
+    if (!g.refl_gen_set_layout || !g.refl_res_set_layout) goto fail;
+    g.refl_gen_layout = refl_make_pipeline_layout(g.refl_gen_set_layout);
+    g.refl_res_layout = refl_make_pipeline_layout(g.refl_res_set_layout);
+    if (!g.refl_gen_layout || !g.refl_res_layout) goto fail;
+    g.refl_gen_pipe = refl_make_pipeline(kReflGenSrc, g.refl_gen_layout, "rt_reflect_gen.comp");
+    g.refl_res_pipe = refl_make_pipeline(kReflResolveSrc, g.refl_res_layout, "rt_reflect_resolve.comp");
+    if (!g.refl_gen_pipe || !g.refl_res_pipe) goto fail;
+    g.refl_pipe_ok = true;
+    RT_LOG("reflection compute pipelines ready (ray-gen + resolve)\n");
+    return true;
+fail:
+    RT_LOG("reflection compute pipeline init failed; reflection disabled for this session\n");
+    g.refl_pipe_ok = false;
+    return false;
+}
+
+static bool slot_ensure_mat(RtSlot *s, uint32_t w, uint32_t h, VkFormat fmt, VkCommandBuffer cb) {
+    if (s->mat_view && s->mat_fmt == fmt && s->mat_w == w && s->mat_h == h) return true;
+    if (s->mat_view) { tex_free(&s->mat_copy, &s->mat_alloc, &s->mat_view); s->mat_fmt = VK_FORMAT_UNDEFINED; }
+    if (!tex_new(fmt, w, h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                 &s->mat_copy, &s->mat_alloc, &s->mat_view, cb))
+        return false;
+    s->mat_fmt = fmt, s->mat_w = w, s->mat_h = h;
+    return true;
+}
+
+static bool slot_ensure_refl(RtSlot *s, VkCommandBuffer cb) {
+    if (s->refl_ready) return true;
+    if (s->xeg_refl_failed || !g.xeg_refl_create || !g.xeg_refl_cmd || !g.xeg_refl_destroy) return false;
+    uint32_t ow = s->out_w ? s->out_w : 1, oh = s->out_h ? s->out_h : 1;
+    VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!tex_new(VK_FORMAT_R32G32B32A32_SFLOAT, ow, oh, u, VK_IMAGE_ASPECT_COLOR_BIT,
+                 &s->refl_origin_img, &s->refl_origin_alloc, &s->refl_origin_view, cb) ||
+        !tex_new(VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, u, VK_IMAGE_ASPECT_COLOR_BIT,
+                 &s->refl_dir_img, &s->refl_dir_alloc, &s->refl_dir_view, cb) ||
+        !tex_new(VK_FORMAT_R32G32B32A32_UINT, ow, oh, u, VK_IMAGE_ASPECT_COLOR_BIT,
+                 &s->refl_hit_img, &s->refl_hit_alloc, &s->refl_hit_view, cb) ||
+        !tex_new(VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, u, VK_IMAGE_ASPECT_COLOR_BIT,
+                 &s->refl_color_img, &s->refl_color_alloc, &s->refl_color_view, cb)) {
+        RT_LOG("reflection image allocation failed (%ux%u)\n", ow, oh);
+        s->xeg_refl_failed = true;
+        return false;
+    }
+    OhosXegRTReflectionCreateInfo ci;
+    memset(&ci, 0, sizeof ci);
+    ci.sType = 2;  // XEG_STRUCTURE_TYPE_RT_REFLECTION_CREATE_INFO
+    ci.renderSize = (VkExtent2D){ow, oh};
+    ci.enableFastTrace = true;
+    VkResult r = g.xeg_refl_create(g_vk.dev, &ci, &s->xeg_refl);
+    if (r != VK_SUCCESS || !s->xeg_refl) {
+        RT_LOG("HMS_XEG_CreateRTReflection(%ux%u) failed: %d\n", ow, oh, (int)r);
+        s->xeg_refl = NULL;
+        s->xeg_refl_failed = true;
+        tex_free(&s->refl_origin_img, &s->refl_origin_alloc, &s->refl_origin_view);
+        tex_free(&s->refl_dir_img, &s->refl_dir_alloc, &s->refl_dir_view);
+        tex_free(&s->refl_hit_img, &s->refl_hit_alloc, &s->refl_hit_view);
+        tex_free(&s->refl_color_img, &s->refl_color_alloc, &s->refl_color_view);
+        return false;
+    }
+    s->refl_w = ow, s->refl_h = oh;
+    s->refl_ready = true;
+    RT_LOG("XEG RTReflection slot ready: %ux%u (origin RGBA32F, dir RGBA16F, hit RGBA32UI, color RGBA16F, fastTrace=1)\n", ow, oh);
+    return true;
+}
+
 // ------------------------------------------------------------------ mesh / BLAS
 static uint32_t hash_key(uint64_t k) {
     k ^= k >> 33;
@@ -468,7 +734,9 @@ static void mesh_hash_insert(uint32_t idx) {
     g_hash[h] = (int32_t)idx + 1;
 }
 
-static bool mesh_build(RtMesh *m, bool update) {
+// Allocate persistent BLAS + scratch for a mesh (first sighting).  Actual build recording is batched in
+// ohos_rt_render_ao_mask_prepare so hundreds of meshes are submitted in one vkCmdBuildAccelerationStructuresKHR call.
+static bool mesh_create_blas(RtMesh *m) {
     VkAccelerationStructureGeometryKHR geom = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
                                                .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR};
     geom.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
@@ -489,57 +757,100 @@ static bool mesh_build(RtMesh *m, bool update) {
         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
         .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
-        .mode = update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .geometryCount = 1,
-        .pGeometries = &geom,
-        .dstAccelerationStructure = m->blas,
-        .srcAccelerationStructure = update ? m->blas : VK_NULL_HANDLE,
-    };
+        .pGeometries = &geom};
     uint32_t prim = m->indexed ? m->icount / 3 : m->ivcount / 3;
     if (prim == 0) return false;
-    if (!update) {
-        VkAccelerationStructureBuildSizesInfoKHR sz = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-        vkGetAccelerationStructureBuildSizesKHR(g_vk.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &prim, &sz);
-        if (!sz.accelerationStructureSize || !sz.buildScratchSize) return false;
-        VkBufferUsageFlags as_usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        if (!buf_new(sz.accelerationStructureSize, as_usage, false, &m->blas_buf, &m->blas_alloc, NULL)) return false;
-        VkAccelerationStructureCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-                                                   .buffer = m->blas_buf, .size = sz.accelerationStructureSize,
-                                                   .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR};
-        if (vkCreateAccelerationStructureKHR(g_vk.dev, &ci, NULL, &m->blas) != VK_SUCCESS) return false;
-        bgi.dstAccelerationStructure = m->blas;
-        VkAccelerationStructureDeviceAddressInfoKHR ai = {
-            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = m->blas};
-        m->blas_addr = vkGetAccelerationStructureDeviceAddressKHR(g_vk.dev, &ai);
-        if (!buf_new(sz.buildScratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false,
-                     &m->scratch_buf, &m->scratch_alloc, NULL))
-            return false;
-        VkBufferDeviceAddressInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = m->scratch_buf};
-        bgi.scratchData.deviceAddress = vkGetBufferDeviceAddress(g_vk.dev, &bi);
-        g.stats_bytes_as += sz.accelerationStructureSize + sz.buildScratchSize + (uint64_t)sizeof(RtMesh);
-        m->bytes = sz.accelerationStructureSize + sz.buildScratchSize;
-    } else {
-        VkBufferDeviceAddressInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = m->scratch_buf};
-        bgi.scratchData.deviceAddress = vkGetBufferDeviceAddress(g_vk.dev, &bi);
-    }
-    VkAccelerationStructureBuildRangeInfoKHR range = {.primitiveCount = prim};
-    const VkAccelerationStructureBuildRangeInfoKHR *pr = &range;
-    vkCmdBuildAccelerationStructuresKHR(vk_cmd(), 1, &bgi, &pr);
-    m->built = true;
+    VkAccelerationStructureBuildSizesInfoKHR sz = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    vkGetAccelerationStructureBuildSizesKHR(g_vk.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &prim, &sz);
+    if (!sz.accelerationStructureSize || !sz.buildScratchSize) return false;
+    VkBufferUsageFlags as_usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (!buf_new(sz.accelerationStructureSize, as_usage, false, &m->blas_buf, &m->blas_alloc, NULL)) return false;
+    VkAccelerationStructureCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+                                               .buffer = m->blas_buf, .size = sz.accelerationStructureSize,
+                                               .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR};
+    if (vkCreateAccelerationStructureKHR(g_vk.dev, &ci, NULL, &m->blas) != VK_SUCCESS) return false;
+    VkAccelerationStructureDeviceAddressInfoKHR ai = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = m->blas};
+    m->blas_addr = vkGetAccelerationStructureDeviceAddressKHR(g_vk.dev, &ai);
+    if (!buf_new(sz.buildScratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false,
+                 &m->scratch_buf, &m->scratch_alloc, NULL))
+        return false;
+    g.stats_bytes_as += sz.accelerationStructureSize + sz.buildScratchSize + (uint64_t)sizeof(RtMesh);
+    m->bytes = sz.accelerationStructureSize + sz.buildScratchSize;
     return true;
+}
+
+static bool mesh_fill_build(RtMesh *m, VkAccelerationStructureGeometryKHR *geom,
+                            VkAccelerationStructureBuildGeometryInfoKHR *bgi,
+                            VkAccelerationStructureBuildRangeInfoKHR *range) {
+    uint32_t prim = m->indexed ? m->icount / 3 : m->ivcount / 3;
+    if (prim == 0) return false;
+    *geom = (VkAccelerationStructureGeometryKHR){.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+                                                 .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR};
+    geom->geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    geom->geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    geom->geometry.triangles.vertexData.deviceAddress = m->v_addr;
+    geom->geometry.triangles.vertexStride = 16;
+    geom->geometry.triangles.maxVertex = m->ivcount - 1;
+    if (m->indexed) {
+        geom->geometry.triangles.indexType = m->itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        geom->geometry.triangles.indexData.deviceAddress = m->ib_addr;
+    } else {
+        geom->geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+        geom->geometry.triangles.indexData.deviceAddress = 0;
+    }
+    geom->flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    VkBufferDeviceAddressInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = m->scratch_buf};
+    bool upd = m->built;
+    *bgi = (VkAccelerationStructureBuildGeometryInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+        .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                 VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+        .mode = upd ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        .geometryCount = 1,
+        .pGeometries = geom,
+        .dstAccelerationStructure = m->blas,
+        .srcAccelerationStructure = upd ? m->blas : VK_NULL_HANDLE,
+        .scratchData.deviceAddress = vkGetBufferDeviceAddress(g_vk.dev, &bi)};
+    *range = (VkAccelerationStructureBuildRangeInfoKHR){.primitiveCount = prim};
+    return true;
+}
+
+static void blas_batch_flush(VkCommandBuffer cb, uint32_t *n, VkAccelerationStructureBuildGeometryInfoKHR *bgis,
+                             const VkAccelerationStructureBuildRangeInfoKHR **pranges) {
+    if (!*n) return;
+    vkCmdBuildAccelerationStructuresKHR(cb, *n, bgis, pranges);
+    *n = 0;
 }
 
 // ------------------------------------------------------------------ public: scene lifecycle
 static void reset_pass(void) {
     g.in_scene = true;
     g.pass_id++;
-    g_nframe = 0;
-    g.stats_frame_verts = 0;
-    g.skipped_draws = 0;
-    g.capped_draws = 0;
     g_draw_active = false;
-    ohos_rt_set_mask_ready(false);
     update_matrices();
+    uint64_t fid = renderer_present_count();
+    if (!g_frame_started || fid != g_frame_id) {
+        if (g_frame_started && g_passes_logged < 6) {
+            RT_LOG("frame %llu: %u main G-buffer passes (%u meshes accumulated), will run RT once at composite\n",
+                   (unsigned long long)g_frame_id, g_passes_this_frame, g_nframe);
+            g_passes_logged++;
+        }
+        g_frame_started = true;
+        g_frame_id = fid;
+        g_frame_pending = false;
+        g_mask_prepared = false;
+        g_passes_this_frame = 0;
+        g_nframe = 0;
+        g.stats_frame_verts = 0;
+        g.skipped_draws = 0;
+        g.capped_draws = 0;
+        ohos_rt_set_mask_ready(false);
+    }
+    g_passes_this_frame++;
 }
 
 bool ohos_rt_render_scene_begin(void) {
@@ -562,7 +873,7 @@ bool ohos_rt_render_capture_active(void) { return g.active && g.in_scene; }
 bool ohos_rt_render_capture_wanted(void) { return g.active && g.in_scene && g.vp_valid && g.have_matrix; }
 
 void ohos_rt_render_capture_vp(const float *u, uint32_t size, int flip_y, int flip_x, int depth_minus_one) {
-    if (!g.active && !ohos_rt_requested()) return;
+    if (!ohos_rt_requested()) return;
     static int vp_rej_logged;
     static int vp_ok_dbg;
     if (!u || size != 320) {
@@ -596,11 +907,18 @@ void ohos_rt_render_capture_vp(const float *u, uint32_t size, int flip_y, int fl
 // scene UBO (u+32..47, row-major rows).  For an orthographic light camera, row 2's linear part is the world -> view z
 // axis (the light camera's backward direction), so the light travel direction is minus that row.  We only need the
 // direction: it is translation invariant, so it stays valid for the camera-relative geometry captured for RT.
-void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size) {
+void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size, int width, int height) {
     if (!ohos_rt_requested()) return;
     static int bad_logged;
+    static int src_logged;
+    // The sun cascades are square depth targets (BOTW 1.9.0: 896x896, 3 layers). Other depth-only passes (screen
+    // depth copies, character prepasses) are not the sun's light camera and would corrupt the direction if captured.
+    if (width < 512 || height < 512 || width != height) {
+        if (src_logged++ < 4) RT_LOG("shadow vp skipped: target %dx%d (not a square shadow cascade)\n", width, height);
+        return;
+    }
     if (!u || size < 48 * 4) {
-        if (bad_logged++ < 3) RT_LOG("shadow vp rejected: u=%p size=%u\n", (const void *)u, size);
+        if (bad_logged++ < 3) RT_LOG("shadow vp rejected: u=%p size=%u target=%dx%d\n", (const void *)u, size, width, height);
         return;
     }
     const float *vp = u + 32;
@@ -618,8 +936,8 @@ void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size) {
     memcpy(g_sun_dir, d, sizeof g_sun_dir);
     g_sun_valid = true;
     if (g_sun_logged++ < 2 || (changed && g_sun_logged % 600 == 0))
-        RT_LOG("sun direction from shadow VP: (%.3f %.3f %.3f) row2=(%.3f %.3f %.3f) size=%u\n", d[0], d[1], d[2], x, y,
-               z, size);
+        RT_LOG("sun direction from shadow VP: (%.3f %.3f %.3f) row2=(%.3f %.3f %.3f) target=%dx%d size=%u\n", d[0],
+               d[1], d[2], x, y, z, width, height, size);
 }
 
 // Allocate/reuse a mesh.  Returns mesh index or -1 (skipped: budget / bad geometry).
@@ -687,15 +1005,15 @@ static int32_t mesh_get_or_create(uint64_t key, bool indexed, int itype, const v
 bool ohos_rt_render_draw_begin(uint64_t mesh_key, bool indexed, int index_type, const void *indices, uint32_t index_count,
                                uint32_t vertex_base, uint32_t vertex_count_or_zero, OhosRtCapParam *param) {
     g_draw_active = false;
-    if (!g.active || !g.in_scene || !g.have_matrix || !param) return false;
+    if (!g.active || !ohos_rt_requested() || !g.in_scene || !g.have_matrix || !param) return false;
     if (index_count < 3) return false;
     uint32_t slots = 0;
     int32_t mi = mesh_get_or_create(mesh_key, indexed, index_type, indices, index_count, vertex_base,
                                     vertex_count_or_zero, &slots);
     if (mi < 0) { g.skipped_draws++; return false; }
     RtMesh *m = &g_meshes[mi];
-    if (m->last_pass != (uint32_t)g.pass_id) {
-        m->last_pass = (uint32_t)g.pass_id;
+    if (m->last_frame != (uint32_t)g_frame_id) {
+        m->last_frame = (uint32_t)g_frame_id;
         if (g_nframe < RT_CAP_MAX_MESHES) g_frame_meshes[g_nframe++] = (uint32_t)mi;
     }
     memcpy(param->clip_to_rt, g.clip_to_rt_col, sizeof param->clip_to_rt);
@@ -720,6 +1038,13 @@ bool ohos_rt_render_cap_buffer_info(void *outBuf, uint64_t *outOff, uint64_t *ou
 // ------------------------------------------------------------------ end of G-buffer pass: copy G-buffer, build AS, run XEG
 static void slot_free(RtSlot *s) {
     if (!s->used) return;
+    if (s->xeg_refl && g.xeg_refl_destroy) g.xeg_refl_destroy(s->xeg_refl);
+    tex_free(&s->refl_origin_img, &s->refl_origin_alloc, &s->refl_origin_view);
+    tex_free(&s->refl_dir_img, &s->refl_dir_alloc, &s->refl_dir_view);
+    tex_free(&s->refl_hit_img, &s->refl_hit_alloc, &s->refl_hit_view);
+    tex_free(&s->refl_color_img, &s->refl_color_alloc, &s->refl_color_view);
+    tex_free(&s->mat_copy, &s->mat_alloc, &s->mat_view);
+    if (g_refl_slot == s) g_refl_slot = NULL;
     if (s->xeg && g.xeg_destroy) g.xeg_destroy(s->xeg);
     tex_free(&s->ao_img, &s->ao_alloc, &s->ao_view);
     tex_free(&s->depth_copy, &s->depth_alloc, &s->depth_view);
@@ -729,7 +1054,7 @@ static void slot_free(RtSlot *s) {
 
 // Returns the persistent XEG VisibleMask slot for this G-buffer resolution/formats, creating it once.
 static RtSlot *slot_get(uint32_t w, uint32_t h, VkFormat df, VkFormat nf, VkCommandBuffer cb) {
-    uint32_t ow = w / 2 ? w / 2 : 1, oh = h / 2 ? h / 2 : 1;
+    uint32_t ow = w / 4 ? w / 4 : 1, oh = h / 4 ? h / 4 : 1;
     for (int i = 0; i < RT_SLOTS; i++) {
         RtSlot *s = &g_slots[i];
         if (s->used && s->in_w == w && s->in_h == h && s->depth_fmt == df && s->normal_fmt == nf) {
@@ -774,7 +1099,7 @@ static RtSlot *slot_get(uint32_t w, uint32_t h, VkFormat df, VkFormat nf, VkComm
     ci.enableRTShadow = ohos_rt_shadow_strength() > 0;
     ci.enableRTAO = true;
     ci.traversalMode = 1;  // performances
-    ci.denoiseMode = 2;    // balanced
+    ci.denoiseMode = 3;    // performances (was balanced; 1/4-res + PERFORMANCES for mobile frame budget)
     ci.aoOnlyInShadow = false;
     ci.reverseZ = false;
     VkResult r = g.xeg_create(g_vk.dev, &ci, &s->xeg);
@@ -791,7 +1116,7 @@ static RtSlot *slot_get(uint32_t w, uint32_t h, VkFormat df, VkFormat nf, VkComm
     s->depth_fmt = df, s->normal_fmt = nf;
     s->mask_frame = 0;
     s->last_use = ++g_slot_seq;
-    RT_LOG("XEG VisibleMask slot ready: %ux%u gbuffer (dfmt=%d nfmt=%d) -> %ux%u R8G8 shadow+AO mask (shadow=%d ao=1, balanced, performances)\n",
+    RT_LOG("XEG VisibleMask slot ready: %ux%u gbuffer (dfmt=%d nfmt=%d) -> %ux%u R8G8 shadow+AO mask (shadow=%d ao=1, denoise=performances, traversal=performances)\n",
            w, h, (int)df, (int)nf, ow, oh, (int)ci.enableRTShadow);
     return s;
 }
@@ -805,29 +1130,79 @@ static void barrier_as_read(VkCommandBuffer cb) {
 }
 
 void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint32_t dw, uint32_t dh, uint32_t dsamples,
-                              void *normalImage, int normalFmt, uint32_t nw, uint32_t nh) {
-    VkCommandBuffer cb = (VkCommandBuffer)cb_arg;
+                              void *normalImage, int normalFmt, uint32_t nw, uint32_t nh,
+                              void *materialImage, int materialFmt, uint32_t mw, uint32_t mh) {
+    (void)cb_arg;
     bool was = g.in_scene;
     g.in_scene = false;
     static uint32_t end_calls;
     uint32_t end_no = ++end_calls;
     bool dbg = end_no <= 4 || (end_no % 300) == 0;
     if (dbg)
-        RT_LOG("scene_end #%u: active=%d was=%d cb=%p d=%p n=%p ds=%u dw=%ux%u nw=%ux%u dfmt=%d nfmt=%d nframe=%u vp=%d mat=%d\n",
-               end_no, (int)g.active, (int)was, (void *)cb, depthImage, normalImage, dsamples, dw, dh, nw, nh, depthFmt,
-               normalFmt, g_nframe, (int)g.vp_valid, (int)g.have_matrix);
-    if (!g.active || !was || !cb) { g_draw_active = false; return; }
+        RT_LOG("scene_end #%u: active=%d was=%d d=%p n=%p mat=%p ds=%u dw=%ux%u nw=%ux%u mw=%ux%u dfmt=%d nfmt=%d mfmt=%d nframe=%u vp=%d mat=%d\n",
+               end_no, (int)g.active, (int)was, depthImage, normalImage, materialImage, dsamples, dw, dh, nw, nh, mw, mh,
+               depthFmt, normalFmt, materialFmt, g_nframe, (int)g.vp_valid, (int)g.have_matrix);
+    if (!g.active || !ohos_rt_requested() || !was) { g_draw_active = false; return; }
     if (!depthImage || !normalImage || dsamples != 1 || dw == 0 || dh == 0) {
         if (dbg) RT_LOG("scene_end skipped: bad args\n");
         return;
     }
     if (nw != dw || nh != dh) { g.capped_draws++; g.skipped_draws++; if (dbg) RT_LOG("scene_end skipped: size mismatch\n"); return; }
     if (g_nframe == 0) { if (dbg) RT_LOG("scene_end skipped: no capture draws\n"); return; }
-    VkFormat df = (VkFormat)depthFmt, nf = (VkFormat)normalFmt;
+    // Defer all GPU work (depth/normal copy, BLAS/TLAS build, XEG VisibleMask) until the scene composite draw;
+    // BOTW issues many main G-buffer passes per frame, each with a subset of geometry.
+    g_frame_pending = true;
+    g_pend_depth = depthImage;
+    g_pend_normal = normalImage;
+    g_pend_mat = materialImage;
+    g_pend_df = depthFmt;
+    g_pend_nf = normalFmt;
+    g_pend_mf = materialFmt;
+    g_pend_dw = dw, g_pend_dh = dh, g_pend_nw = nw, g_pend_nh = nh, g_pend_mw = mw, g_pend_mh = mh;
+}
 
-    // 1) copy depth + normal into this resolution's persistent sampled images (same formats, GENERAL layout)
+void *ohos_rt_render_ao_mask_prepare(void *cb_arg) {
+    VkCommandBuffer cb = (VkCommandBuffer)cb_arg;
+    if (!g.active || !ohos_rt_requested() || !cb) return NULL;
+    if (!g_frame_started || renderer_present_count() != g_frame_id) return NULL;
+    RtSlot *ready = g_slot;
+    if (g_mask_prepared)
+        return (ready && ready->used && ready->xeg && ready->ao_view && ohos_rt_mask_ready()) ? (void *)ready->ao_view : NULL;
+    if (!g_frame_pending || !g_pend_depth || !g_pend_normal || g_nframe == 0) return NULL;
+    void *depthImage = g_pend_depth, *normalImage = g_pend_normal;
+    int depthFmt = g_pend_df, normalFmt = g_pend_nf;
+    uint32_t dw = g_pend_dw, dh = g_pend_dh, nw = g_pend_nw, nh = g_pend_nh;
+    VkFormat df = (VkFormat)depthFmt, nf = (VkFormat)normalFmt;
+    g_frame_pending = false;
+    g_refl_slot = NULL;
+    g_refl_prepared_frame = 0;
+    g_refl_resolved_frame = 0;
+
+    static int mat_logged;
+    if (!mat_logged && g_pend_mat) {
+        RT_LOG("G-buffer material target: %p fmt=%d %ux%u supported=%d (water_mat=%d)\n", g_pend_mat, g_pend_mf,
+               g_pend_mw, g_pend_mh, (int)mat_fmt_supported((VkFormat)g_pend_mf), ohos_rt_water_material());
+        mat_logged = 1;
+    }
+    bool refl_on = ohos_rt_reflection_strength() > 0 && ohos_rt_xeg_reflection() && g.xeg_refl_loaded && !g.xeg_refl_failed;
+    if (refl_on) {
+        if (!g_pend_mat || !mat_fmt_supported((VkFormat)g_pend_mf) || g_pend_mw != dw || g_pend_mh != dh) {
+            if (g.refl_failed_logged++ < 2)
+                RT_LOG("reflection skipped: material target missing/unsupported (mat=%p fmt=%d %ux%u, depth %ux%u)\n",
+                       g_pend_mat, g_pend_mf, g_pend_mw, g_pend_mh, dw, dh);
+            refl_on = false;
+        } else if (!refl_pipelines_init()) {
+            refl_on = false;
+        }
+    }
+
+    // 1) copy depth + normal (+ material when reflection is enabled) into this resolution's persistent sampled images
     RtSlot *sl = slot_get(dw, dh, df, nf, cb);
-    if (!sl) { g.skipped_draws++; return; }
+    if (!sl) { g.skipped_draws++; return NULL; }
+    if (refl_on && !slot_ensure_mat(sl, dw, dh, (VkFormat)g_pend_mf, cb)) {
+        RT_LOG("reflection skipped: material copy allocation failed\n");
+        refl_on = false;
+    }
     vk_full_barrier(cb);
     VkImageCopy dc = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
                       .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .extent = {dw, dh, 1}};
@@ -835,20 +1210,41 @@ void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint
     VkImageCopy nc = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                       .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {dw, dh, 1}};
     vkCmdCopyImage(cb, (VkImage)normalImage, VK_IMAGE_LAYOUT_GENERAL, sl->normal_copy, VK_IMAGE_LAYOUT_GENERAL, 1, &nc);
+    if (refl_on) {
+        VkImageCopy mc = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {dw, dh, 1}};
+        vkCmdCopyImage(cb, (VkImage)g_pend_mat, VK_IMAGE_LAYOUT_GENERAL, sl->mat_copy, VK_IMAGE_LAYOUT_GENERAL, 1, &mc);
+    }
 
-    // 2) build/refit BLASes for every mesh touched this pass
+    // 2) build/refit BLASes for every mesh captured across this frame's main G-buffer passes.
+    // Batched in chunks so ~800 meshes cost a handful of vkCmdBuildAccelerationStructuresKHR calls per frame.
     vk_full_barrier(cb);  // capture SSBO writes from scene draws -> AS build reads
-    uint32_t built = 0, updated = 0;
+    enum { RT_BLAS_BATCH = 128 };
+    VkAccelerationStructureGeometryKHR geoms[RT_BLAS_BATCH];
+    VkAccelerationStructureBuildGeometryInfoKHR bgis[RT_BLAS_BATCH];
+    VkAccelerationStructureBuildRangeInfoKHR ranges[RT_BLAS_BATCH];
+    const VkAccelerationStructureBuildRangeInfoKHR *pranges[RT_BLAS_BATCH];
+    uint32_t batch = 0, built = 0, updated = 0;
     for (uint32_t i = 0; i < g_nframe; i++) {
         RtMesh *m = &g_meshes[g_frame_meshes[i]];
         bool upd = m->built;
-        if (!mesh_build(m, upd)) { g.skipped_draws++; continue; }
-        if (upd) updated++; else built++;
+        if (!upd) {
+            if (!mesh_create_blas(m)) { g.skipped_draws++; continue; }
+        } else if (!m->scratch_buf || !m->blas) {
+            g.skipped_draws++;
+            continue;
+        }
+        if (!mesh_fill_build(m, &geoms[batch], &bgis[batch], &ranges[batch])) { g.skipped_draws++; continue; }
+        pranges[batch] = &ranges[batch];
+        batch++;
+        if (upd) updated++; else { built++; m->built = true; }
+        if (batch == RT_BLAS_BATCH) blas_batch_flush(cb, &batch, bgis, pranges);
     }
-    if (!built && !updated) return;
+    blas_batch_flush(cb, &batch, bgis, pranges);
+    if (!built && !updated) return NULL;
     barrier_as_read(cb);
 
-    // 3) TLAS: one instance per mesh touched this pass, identity transform (vertices already translated space)
+    // 3) TLAS: one instance per unique mesh captured this frame, identity transform (vertices already translated space)
     VkAccelerationStructureInstanceKHR *inst = (VkAccelerationStructureInstanceKHR *)g.inst_ptr;
     uint32_t ninst = 0;
     for (uint32_t i = 0; i < g_nframe && ninst < RT_CAP_MAX_INSTANCES; i++) {
@@ -864,7 +1260,7 @@ void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint
         in.accelerationStructureReference = m->blas_addr;
         inst[ninst++] = in;
     }
-    if (!ninst) return;
+    if (!ninst) return NULL;
     vmaFlushAllocation(g_vk.vma, g.inst_alloc, 0, (VkDeviceSize)ninst * sizeof(VkAccelerationStructureInstanceKHR));
     if (!g.tlas) {
         VkAccelerationStructureGeometryKHR tgeom = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
@@ -880,18 +1276,18 @@ void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint
         uint32_t maxn = RT_CAP_MAX_INSTANCES;
         VkAccelerationStructureBuildSizesInfoKHR sz = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         vkGetAccelerationStructureBuildSizesKHR(g_vk.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &maxn, &sz);
-        if (!sz.accelerationStructureSize) { rt_fail("TLAS build size"); return; }
+        if (!sz.accelerationStructureSize) { rt_fail("TLAS build size"); return NULL; }
         VkBufferUsageFlags as_usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         if (!buf_new(sz.accelerationStructureSize, as_usage, false, &g.tlas_buf, &g.tlas_alloc, NULL) ||
             !buf_new(sz.buildScratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false,
                      &g.tlas_scratch_buf, &g.tlas_scratch_alloc, NULL)) {
             rt_fail("TLAS allocation");
-            return;
+            return NULL;
         }
         VkAccelerationStructureCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
                                                    .buffer = g.tlas_buf, .size = sz.accelerationStructureSize,
                                                    .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR};
-        if (vkCreateAccelerationStructureKHR(g_vk.dev, &ci, NULL, &g.tlas) != VK_SUCCESS) { rt_fail("TLAS create"); return; }
+        if (vkCreateAccelerationStructureKHR(g_vk.dev, &ci, NULL, &g.tlas) != VK_SUCCESS) { rt_fail("TLAS create"); return NULL; }
         VkAccelerationStructureDeviceAddressInfoKHR ai = {
             .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = g.tlas};
         g.tlas_addr = vkGetAccelerationStructureDeviceAddressKHR(g_vk.dev, &ai);
@@ -934,15 +1330,15 @@ void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint
     ao.rayPerPixel = 1;
     OhosXegRTShadowAODenoiserParameters dn;
     memset(&dn, 0, sizeof dn);
-    dn.temporalBlendFactor = 0.075f;
+    dn.temporalBlendFactor = ohos_rt_temporal_blend();
     dn.positionConstantDistance = 1.0f;
-    dn.spatialDenoiseTimes = 2;
+    dn.spatialDenoiseTimes = 1;
     dn.ghostingAlpha = 0.0f;
     dn.spatialNormalWeight = 1.0f;
     dn.spatialMaxKernelStep = 0;
     OhosXegRTShadowParameters sh;
     memset(&sh, 0, sizeof sh);
-    sh.rayTMax = 100.0f, sh.rayTMin = 0.1f;
+    sh.rayTMax = ohos_rt_shadow_tmax(), sh.rayTMin = 0.1f;
     if (g_sun_valid) {
         sh.sunDirection[0] = g_sun_dir[0], sh.sunDirection[1] = g_sun_dir[1], sh.sunDirection[2] = g_sun_dir[2];
     } else {
@@ -950,12 +1346,13 @@ void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint
     }
     sh.raySourceAngleInDegree = 0.53f;
     sh.shadowCullMask = 0x5FF;
-    sh.shadowCullDistance = 120.0f;
+    sh.shadowCullDistance = ohos_rt_shadow_cull();
     sh.rayPerPixel = 1;
     if (g.frame_count == 0)
-        RT_LOG("RT Shadow params: enabled=%d sunDir=(%.3f %.3f %.3f) source=%s TMax=%.0f angle=%.2fdeg\n",
+        RT_LOG("RT Shadow params: enabled=%d sunDir=(%.3f %.3f %.3f) source=%s TMax=%.0f cull=%.0f angle=%.2fdeg temporal=%.2f\n",
                (int)(ohos_rt_shadow_strength() > 0), sh.sunDirection[0], sh.sunDirection[1], sh.sunDirection[2],
-               g_sun_valid ? "shadow-pass-VP" : "fallback", sh.rayTMax, sh.raySourceAngleInDegree);
+               g_sun_valid ? "shadow-pass-VP" : "fallback", (double)sh.rayTMax, (double)sh.shadowCullDistance,
+               (double)sh.raySourceAngleInDegree, (double)dn.temporalBlendFactor);
     OhosXegRTShadowAODescription desc;
     memset(&desc, 0, sizeof desc);
     desc.sType = 1;  // XEG_STRUCTURE_TYPE_RT_SHADOWAO_DESCRIPTION
@@ -979,28 +1376,134 @@ void ohos_rt_render_scene_end(void *cb_arg, void *depthImage, int depthFmt, uint
     if (g.frame_count == 0) RT_LOG("XEG cmd recorded: r=%d\n", (int)xr);
     if (xr != VK_SUCCESS) {
         if (!g.xeg_cmd_failed_logged++) RT_LOG("HMS_XEG_CmdRenderRTVisibleMask failed: %d\n", (int)xr);
-        return;
+        return NULL;
     }
     vk_full_barrier(cb);
-    sl->mask_frame = renderer_present_count();
+    sl->mask_frame = g_frame_id;
     g_slot = sl;
-    g.mask_frame = sl->mask_frame;
+    g.mask_frame = g_frame_id;
+    g_mask_prepared = true;
     ohos_rt_set_mask_ready(true);
     g.frame_count++;
     g.stats_frame_meshes = ninst;
     g.stats_frame_verts = 0;
     if (g.frame_count <= 3 || (g.frame_count % 120) == 0)
-        RT_LOG("pass %u: %u instances (%u built, %u refit), %u staged draws, %u skipped, AS %.1f MiB, capture %.1f/%.0f MiB, xeg=%d\n",
-               g.frame_count, ninst, built, updated, g_nframe, g.skipped_draws,
+        RT_LOG("frame %u: %u instances (%u built, %u refit), %u meshes / %u passes, AS %.1f MiB, capture %.1f/%.0f MiB, xeg=%d\n",
+               g.frame_count, ninst, built, updated, g_nframe, g_passes_this_frame,
                (double)g.stats_bytes_as / (1024.0 * 1024.0), (double)(g.cap_used_slots * 16) / (1024.0 * 1024.0),
                (double)g.cap_size / (1024.0 * 1024.0), (int)xr);
+
+    // 5) RT-P3 reflection prototype: ray-gen compute (water material mask -> world-space reflected rays),
+    //    XEG RTReflection hit-info pass; color resolve happens later once the lit scene view is known.
+    if (refl_on && slot_ensure_refl(sl, cb)) {
+        VkDescriptorSet ds = vk_alloc_set(g.refl_gen_set_layout);
+        VkDescriptorImageInfo ii[5] = {
+            {vk_default_sampler(false), sl->depth_view, VK_IMAGE_LAYOUT_GENERAL},
+            {vk_default_sampler(false), sl->normal_view, VK_IMAGE_LAYOUT_GENERAL},
+            {vk_default_sampler(false), sl->mat_view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, sl->refl_origin_view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, sl->refl_dir_view, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        VkWriteDescriptorSet w[5];
+        for (int i = 0; i < 5; i++)
+            w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+                                          .dstBinding = (uint32_t)i, .descriptorCount = 1,
+                                          .descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                                  : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                          .pImageInfo = &ii[i]};
+        vkUpdateDescriptorSets(g_vk.dev, 5, w, 0, NULL);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.refl_gen_pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.refl_gen_layout, 0, 1, &ds, 0, NULL);
+        RtReflPush pc;
+        memset(&pc, 0, sizeof pc);
+        memcpy(pc.m, g.inv_proj_rel_col, sizeof pc.m);
+        pc.params[0] = (float)dw, pc.params[1] = (float)dh, pc.params[2] = (float)ohos_rt_water_material(),
+        pc.params[3] = (float)ohos_rt_wetness() / 100.0f;
+        ohos_rt_reflection_mask(pc.mask);
+        vkCmdPushConstants(cb, g.refl_gen_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof pc, &pc);
+        vkCmdDispatch(cb, (sl->refl_w + 7) / 8, (sl->refl_h + 7) / 8, 1);
+        vk_full_barrier(cb);
+        OhosXegRTReflectionDescription rd;
+        memset(&rd, 0, sizeof rd);
+        rd.sType = 3;  // XEG_STRUCTURE_TYPE_RT_REFLECTION_DESCRIPTION
+        rd.inputRayOriginImage = sl->refl_origin_view;
+        rd.inputRayDirectionImage = sl->refl_dir_view;
+        rd.outputReflectionInfoImage = sl->refl_hit_view;
+        rd.accelerationStructure = g.tlas;
+        rd.rayMin = 0.05f;
+        rd.rayMax = 80.0f;
+        rd.reflectionCullMask = 0xFFu;  // rayFlags = 0, cullMask = 0xFF
+        VkResult rr = g.xeg_refl_cmd(cb, sl->xeg_refl, &rd);
+        if (rr == VK_SUCCESS) {
+            vk_full_barrier(cb);
+            sl->refl_frame = g_frame_id;
+            g_refl_slot = sl;
+            g_refl_prepared_frame = g_frame_id;
+            g.refl_frames++;
+            if (g.refl_frames <= 3 || (g.refl_frames % 120) == 0)
+                RT_LOG("reflection frame %llu: %ux%u rays (water_mat=%d, wet_ids=%d, wetness=%d%%), XEG RTReflection ok\n",
+                       (unsigned long long)g.refl_frames, sl->refl_w, sl->refl_h, ohos_rt_water_material(),
+                       ohos_rt_wet_material_count(), ohos_rt_wetness());
+        } else if (g.refl_failed_logged++ < 3) {
+            RT_LOG("HMS_XEG_CmdRenderRTReflection failed: %d\n", (int)rr);
+        }
+    }
+    return (void *)sl->ao_view;
 }
 
 // ------------------------------------------------------------------ composite hook
+bool ohos_rt_render_reflection_wanted(void) {
+    return ohos_rt_requested() && g.active && ohos_rt_reflection_strength() > 0 && ohos_rt_xeg_reflection() && g.xeg_refl_loaded &&
+           !g.xeg_refl_failed;
+}
+float ohos_rt_render_reflection_strength(void) { return (float)ohos_rt_reflection_strength() / 100.0f; }
+
+void *ohos_rt_render_reflection_resolve(void *cb_arg, void *sceneView) {
+    VkCommandBuffer cb = (VkCommandBuffer)cb_arg;
+    RtSlot *sl = g_refl_slot;
+    if (!g.active || !ohos_rt_requested() || !cb || !sceneView || !sl || !sl->refl_ready || !g.refl_pipe_ok) return NULL;
+    if (!g_frame_started || renderer_present_count() != g_frame_id) return NULL;
+    if (g_refl_prepared_frame != g_frame_id) return NULL;
+    if (g_refl_resolved_frame == g_frame_id) return (void *)sl->refl_color_view;
+    VkDescriptorSet ds = vk_alloc_set(g.refl_res_set_layout);
+    VkDescriptorImageInfo ii[5] = {
+        {vk_default_sampler(true), (VkImageView)sceneView, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(false), sl->refl_hit_view, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(false), sl->refl_origin_view, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(false), sl->refl_dir_view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, sl->refl_color_view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet w[5];
+    for (int i = 0; i < 5; i++)
+        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+                                      .dstBinding = (uint32_t)i, .descriptorCount = 1,
+                                      .descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                              : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                      .pImageInfo = &ii[i]};
+    vkUpdateDescriptorSets(g_vk.dev, 5, w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.refl_res_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.refl_res_layout, 0, 1, &ds, 0, NULL);
+    RtReflPush pc;
+    memset(&pc, 0, sizeof pc);
+    memcpy(pc.m, g.proj_rel_col, sizeof pc.m);
+    pc.params[0] = (float)sl->refl_w, pc.params[1] = (float)sl->refl_h, pc.params[2] = 0.0f, pc.params[3] = 0.0f;
+    vkCmdPushConstants(cb, g.refl_res_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof pc, &pc);
+    vkCmdDispatch(cb, (sl->refl_w + 7) / 8, (sl->refl_h + 7) / 8, 1);
+    vk_full_barrier(cb);
+    g_refl_resolved_frame = g_frame_id;
+    return (void *)sl->refl_color_view;
+}
+
+bool ohos_rt_render_ao_mask_available(void) {
+    if (!ohos_rt_requested() || !g.active || !g_frame_started || renderer_present_count() != g_frame_id) return false;
+    if (g_mask_prepared) return ohos_rt_mask_ready();
+    return g_frame_pending && g_nframe > 0 && g_pend_depth && g_pend_normal;
+}
 void *ohos_rt_render_ao_mask_view(void) {
     RtSlot *sl = g_slot;
-    if (!g.active || !sl || !sl->used || !sl->xeg || !sl->ao_view) return NULL;
-    if (renderer_present_count() != sl->mask_frame) return NULL;  // only the mask produced in this frame
+    if (!ohos_rt_requested() || !g.active || !sl || !sl->used || !sl->xeg || !sl->ao_view) return NULL;
+    if (!g_frame_started || renderer_present_count() != g_frame_id) return NULL;
+    if (sl->mask_frame != g_frame_id) return NULL;
     if (!ohos_rt_mask_ready()) return NULL;
     return (void *)sl->ao_view;
 }
@@ -1016,7 +1519,7 @@ void ohos_rt_render_stats(uint32_t *meshes, uint32_t *frame_meshes, uint32_t *fr
     if (status && status_cap) snprintf(status, status_cap, "%s", g.status[0] ? g.status : "off");
 }
 const char *ohos_rt_render_overlay_short(void) {
-    if (!g.active) return "";
+    if (!g.active || !ohos_rt_requested()) return "";
     RtSlot *sl = g_slot;
     bool sh = ohos_rt_shadow_strength() > 0;
     if (sl && sl->xeg && ohos_rt_mask_ready()) return sh ? "RT-AO+SH" : "RT-AO";
@@ -1026,18 +1529,24 @@ const char *ohos_rt_render_overlay_short(void) {
 #else  // !__OHOS__
 #include "ohos_rt_render.h"
 bool ohos_rt_render_scene_begin(void) { return false; }
-void ohos_rt_render_scene_end(void *a, void *b, int c, uint32_t d, uint32_t e, uint32_t f, void *g, int h, uint32_t i, uint32_t j) {
-    (void)a,(void)b,(void)c,(void)d,(void)e,(void)f,(void)g,(void)h,(void)i,(void)j;
+void ohos_rt_render_scene_end(void *a, void *b, int c, uint32_t d, uint32_t e, uint32_t f, void *g, int h, uint32_t i, uint32_t j,
+                              void *k, int l, uint32_t m, uint32_t n) {
+    (void)a,(void)b,(void)c,(void)d,(void)e,(void)f,(void)g,(void)h,(void)i,(void)j,(void)k,(void)l,(void)m,(void)n;
 }
 bool ohos_rt_render_capture_active(void) { return false; }
 void ohos_rt_render_capture_vp(const float *u, uint32_t size, int fy, int fx, int dm) { (void)u;(void)size;(void)fy;(void)fx;(void)dm; }
-void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size) { (void)u;(void)size; }
+void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size, int w, int h) { (void)u;(void)size;(void)w;(void)h; }
 bool ohos_rt_render_capture_wanted(void) { return false; }
 bool ohos_rt_render_draw_begin(uint64_t k, bool i, int t, const void *p, uint32_t c, uint32_t vb, uint32_t vc, OhosRtCapParam *o) {
     (void)k,(void)i,(void)t,(void)p,(void)c,(void)vb,(void)vc,(void)o; return false;
 }
 void ohos_rt_render_draw_abort(void) {}
 bool ohos_rt_render_cap_buffer_info(void *o, uint64_t *f, uint64_t *r) { (void)o,(void)f,(void)r; return false; }
+bool ohos_rt_render_reflection_wanted(void) { return false; }
+void *ohos_rt_render_reflection_resolve(void *cb, void *sv) { (void)cb, (void)sv; return NULL; }
+float ohos_rt_render_reflection_strength(void) { return 0.0f; }
+bool ohos_rt_render_ao_mask_available(void) { return false; }
+void *ohos_rt_render_ao_mask_prepare(void *cb) { (void)cb; return NULL; }
 void *ohos_rt_render_ao_mask_view(void) { return NULL; }
 float ohos_rt_render_ao_strength(void) { return 0.0f; }
 float ohos_rt_render_shadow_strength(void) { return 0.0f; }

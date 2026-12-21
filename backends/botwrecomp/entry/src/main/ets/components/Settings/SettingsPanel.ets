@@ -5,7 +5,8 @@
 // It edits a BotwSettings: onChanged after every change (the launcher saves at once); with an applyLabel it shows the
 // footer whose button calls onApply (in game: save and restart).
 import { BotwSettings, OPTIONS, GROUPS, PRESETS, SettingOption, Choice, Preset, optionShown, numberValue,
-  settingNeedsRestart, displayHdrMask, displayHdrPeakNits, displayHdrKnown, capabilityClampNotice } from './SettingsModel';
+  settingNeedsRestart, displayHdrMask, displayHdrPeakNits, displayHdrKnown, displayHdrSdrNits, displayHdrMaxHeadroom,
+  capabilityClampNotice, isPhoneDevice, phoneOutputAllowed } from './SettingsModel';
 import { logDisplayHdr } from '../../common/Device';
 import { common } from '@kit.AbilityKit';
 import botw from 'libbotwrecomp.so';
@@ -68,6 +69,10 @@ export struct SettingsPanel {
   @State hdrHighlightDraft: number = 2.30;
   @State hdrInfoMask: number = 0;
   @State hdrInfoPeak: number = 0;
+  @State hdrInfoSdr: number = 0;
+  @State hdrInfoHeadroom: number = 1;
+  @State hdrTestOn: boolean = false;
+  @State lutStrengthDraft: number = 1.0;
   @State lutStatus: string = '';
   @State importingLut: boolean = false;
   @Prop focusGroup: string = '';
@@ -90,6 +95,7 @@ export struct SettingsPanel {
     this.refreshSoc();
     this.refreshLoadTest();
     this.capNotice = capabilityClampNotice();
+    this.lutStrengthDraft = Math.max(0, Math.min(1, Number(this.settings.get('lut_strength')) || 1.0));
   }
 
   private onFocusTick(): void {
@@ -178,10 +184,19 @@ export struct SettingsPanel {
       (this.soc.affinitySupported ? '' : '（本机拓扑不足 2 丛集，绑核自动不生效）');
   }
 
+  // Phones only show the output choices that matter on a handheld screen: full-screen native, 1/2 native, 4K preview.
+  private choicesFor(o: SettingOption): Choice[] {
+    if (o.key === 'output' && isPhoneDevice()) {
+      return o.choices.filter((c: Choice) => phoneOutputAllowed(c.value));
+    }
+    return o.choices;
+  }
+
   private disabledReasons(o: SettingOption): string {
     const out: string[] = [];
-    for (let i = 0; i < o.choices.length; i++) {
-      const r = this.choiceDisabled(o, o.choices[i]);
+    const choices = this.choicesFor(o);
+    for (let i = 0; i < choices.length; i++) {
+      const r = this.choiceDisabled(o, choices[i]);
       if (r.length > 0 && out.indexOf(r) < 0) out.push(r);
     }
     return out.join('；');
@@ -231,12 +246,18 @@ export struct SettingsPanel {
     if (!this.inGame || this.version < 0) return out;
     for (const o of OPTIONS) {
       if (!settingNeedsRestart(o.key) || !optionShown(o, this.settings, this.gameVersion)) continue;
-      if (this.settings.get(o.key) !== (this.baseline.get(o.key) ?? o.fallback)) out.push(o.title);
+      const base = this.baseline.get(o.key) ?? o.fallback;
+      const cur = this.settings.get(o.key);
+      if (cur === base) continue;
+      // Turning RayTrace OFF is live (hotapply.c -> ohos_rt_set_requested(false)); only enabling needs a restart.
+      if (o.key === 'raytracing' && base === 'on' && cur === 'off') continue;
+      out.push(o.title);
     }
     return out;
   }
 
   private restartTag(o: SettingOption): boolean {
+    if (o.key === 'raytracing' && this.settings.get('raytracing') === 'off') return false;
     return this.inGame && this.version >= 0 && settingNeedsRestart(o.key);
   }
 
@@ -249,6 +270,52 @@ export struct SettingsPanel {
 
   private previewOn(): boolean {
     return this.version >= 0 && this.settings.qualityPreviewOn();
+  }
+
+  private rayTraceOn(): boolean {
+    return this.version >= 0 && this.settings.get('raytracing') === 'on';
+  }
+
+  // Top-bar RayTrace switch: ON -> OFF is applied immediately in a running game (hotapply.c disables all RT GPU
+  // hooks on the next frame, perf overlay flips to OFF); OFF -> ON asks to restart so RT pipelines and the RT
+  // pipeline-seed namespace are rebuilt cleanly at startup.
+  private tapRayTrace(): void {
+    if (this.rayTraceOn()) {
+      this.pendingPreset = '';
+      this.settings.set('raytracing', 'off');
+      this.version++;
+      this.onChanged();
+      if (this.inGame) {
+        this.onHotApply();
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: 'RayTrace 已关闭，进入游戏时不启用' });
+      }
+      return;
+    }
+    if (this.xeg.present && !xegRayTracingReady(this.xeg)) {
+      this.getUIContext().getPromptAction().showToast({ message: '本机未通过 Vulkan 硬件光追探测，无法开启 RayTrace' });
+      return;
+    }
+    if (this.inGame) {
+      this.getUIContext().showAlertDialog({
+        title: '开启 RayTrace？',
+        message: '开启光追会捕获 G-buffer 并执行 RTAO / RT 阴影，帧率会明显下降。将立即保存并重启游戏，以重建 RT 管线并切换到 RT 专用种子命名空间。',
+        primaryButton: { value: '取消', action: () => {} },
+        secondaryButton: { value: '开启并重启游戏', action: () => {
+          this.pendingPreset = '';
+          this.settings.set('raytracing', 'on');
+          this.version++;
+          this.onChanged();
+          this.onApply();
+        } }
+      });
+    } else {
+      this.pendingPreset = '';
+      this.settings.set('raytracing', 'on');
+      this.version++;
+      this.onChanged();
+      this.getUIContext().getPromptAction().showToast({ message: 'RayTrace 已开启，进入游戏时生效' });
+    }
   }
 
   // The top-bar 「画质预览」 card is a one-click all-features showcase mode. Enabling always goes through a warning
@@ -369,6 +436,26 @@ export struct SettingsPanel {
   }
 
   @Builder
+  private rayTraceCard() {
+    Column() {
+      Row() {
+        Image(badge('layers')).width(20).height(20).margin({ right: 5 })
+        Text('RayTrace').fontSize(13).fontWeight(FontWeight.Bolder).fontColor(Ui.text).maxLines(1)
+      }.width('100%').justifyContent(FlexAlign.Center)
+      Text(this.rayTraceOn() ? '当前 · 开' : '关').fontSize(10).fontWeight(FontWeight.Bold)
+        .fontColor(this.rayTraceOn() ? '#8DFF9C' : Ui.text3).margin({ top: 4 }).maxLines(1)
+    }
+    .width(104)
+    .alignItems(HorizontalAlign.Center)
+    .padding({ left: 8, right: 8, top: 9, bottom: 9 })
+    .margin({ left: 8 })
+    .borderRadius({ topLeft: 16, bottomRight: 16, topRight: 6, bottomLeft: 6 })
+    .backgroundColor(this.rayTraceOn() ? alpha('#6FE08C', 0.16) : Ui.card2)
+    .border({ width: this.rayTraceOn() ? 1.5 : 1, color: this.rayTraceOn() ? '#6FE08C' : Ui.line })
+    .onClick(() => { this.tapRayTrace(); })
+  }
+
+  @Builder
   private previewCard() {
     Column() {
       Row() {
@@ -442,7 +529,7 @@ export struct SettingsPanel {
     Column() {
       this.optionTitle(o)
       Flex({ wrap: FlexWrap.Wrap }) {
-        ForEach(o.choices, (c: Choice) => { this.choicePill(o, c) }, (c: Choice) => o.key + c.value)
+        ForEach(this.choicesFor(o), (c: Choice) => { this.choicePill(o, c) }, (c: Choice) => o.key + c.value)
       }
       if (this.disabledReasons(o).length > 0) {
         Text('部分选项不可用：' + this.disabledReasons(o)).fontSize(11).fontColor(Ui.warn).lineHeight(17).margin({ bottom: 6 })
@@ -922,7 +1009,26 @@ export struct SettingsPanel {
     try { logDisplayHdr('hdr-cal'); } catch (e) { /* (probe best-effort) */ }
     this.hdrInfoMask = displayHdrMask();
     this.hdrInfoPeak = displayHdrPeakNits();
+    this.hdrInfoSdr = displayHdrSdrNits();
+    this.hdrInfoHeadroom = displayHdrMaxHeadroom();
+    this.hdrTestOn = false;
     this.hdrCalOpen = true;
+  }
+
+  // Restore the HDR calibration to its documented defaults (BT.2408 203-nit paper white, 1000-nit peak, natural curve).
+  private resetHdrDefaults(): void {
+    this.settings.set('hdr_white', '203');
+    this.settings.set('hdr_peak', '1000');
+    this.settings.set('hdr_curve', 'natural');
+    this.settings.set('hdr_gamma', '1.10');
+    this.settings.set('hdr_highlight', '2.30');
+    this.hdrWhiteDraft = 203;
+    this.hdrPeakDraft = 1000;
+    this.hdrGammaDraft = 1.10;
+    this.hdrHighlightDraft = 2.30;
+    this.version++;
+    this.onChanged();
+    this.getUIContext().getPromptAction().showToast({ message: '已恢复默认 203 / 1000 / 自然' });
   }
 
   private setHdrDraft(key: string, value: number, commit: boolean): void {
@@ -1055,8 +1161,9 @@ export struct SettingsPanel {
         Column() {
           Text('屏幕能力（鸿蒙 display API 实测）').fontSize(14).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
           Text('支持格式：' + this.hdrFormatText(this.hdrInfoMask)).fontSize(12).fontColor(Ui.text2).margin({ top: 6 })
-          Text('检测峰值亮度：' + (this.hdrInfoPeak > 0 ? this.hdrInfoPeak + ' nit' :
-            '未取到（设备 API 未返回，按默认 1000 nit）')).fontSize(12).fontColor(Ui.text2).margin({ top: 4 })
+          Text('检测峰值亮度：' + (this.hdrInfoPeak > 0 ? this.hdrInfoPeak + ' nit' : '未取到（设备 API 未返回，按默认 1000 nit）') +
+            (this.hdrInfoSdr > 0 ? ' · SDR 基线 ' + this.hdrInfoSdr + ' nit · 当前 maxHeadroom ' + this.hdrInfoHeadroom + '×' : ''))
+            .fontSize(12).fontColor(Ui.text2).margin({ top: 4 })
           Text('说明：检测值来自 display.getBrightnessInfo() 的 sdrNits × maxHeadroom（API 22+）。该 API 返回的是当前/典型 headroom，通常低于厂商标称的 10% 小窗口峰值（例如标称 8000 nit 的手机这里可能只显示一两千 nit），不是屏幕真实上限。峰值滑条支持 100–10000 nit，可直接选 8000 nit 预设或按规格手动设置；HDR 开关需重启游戏后，在游戏内性能浮窗确认 HDR 状态。')
             .fontSize(11).fontColor(Ui.text3).lineHeight(17).margin({ top: 6 })
         }
@@ -1161,7 +1268,36 @@ export struct SettingsPanel {
               const white = Math.max(100, Math.min(400, Math.round(peak * 0.25)));
               this.hdrPeakPreset(white, peak);
             } }).margin({ right: 8, bottom: 8 })
+            GameButton({ label: '恢复默认（203 / 1000 / 自然）', onTap: () => { this.resetHdrDefaults(); } })
+              .margin({ right: 8, bottom: 8 })
+            GameButton({ label: this.hdrTestOn ? '隐藏 HDR 测试图' : '显示 HDR 测试图', primary: this.hdrTestOn,
+              onTap: () => { this.hdrTestOn = !this.hdrTestOn; } }).margin({ right: 8, bottom: 8 })
           }.width('100%')
+          if (this.hdrTestOn) {
+            Column() {
+              Text('HDR 测试图（给相机/肉眼参考；性能浮窗显示 203→ 当前参考白 nit）').fontSize(11).fontColor(Ui.text2).margin({ bottom: 6 })
+              Row() {
+                Column().layoutWeight(1).height(54).backgroundColor('#000000')
+                Column().layoutWeight(1).height(54).backgroundColor('#1A1A1A')
+                Column().layoutWeight(1).height(54).backgroundColor('#404040')
+                Column().layoutWeight(1).height(54).backgroundColor('#808080')
+                Column().layoutWeight(1).height(54).backgroundColor('#BFBFBF')
+                Column().layoutWeight(1).height(54).backgroundColor('#FFFFFF')
+              }.width('100%').borderRadius(6)
+              Row() {
+                Column().layoutWeight(1).height(36).backgroundColor('#FF0000')
+                Column().layoutWeight(1).height(36).backgroundColor('#00FF00')
+                Column().layoutWeight(1).height(36).backgroundColor('#0000FF')
+                Column().layoutWeight(1).height(36).backgroundColor('#FFFF00')
+                Column().layoutWeight(1).height(36).backgroundColor('#00FFFF')
+                Column().layoutWeight(1).height(36).backgroundColor('#FF00FF')
+              }.width('100%').margin({ top: 4 }).borderRadius(6)
+              Text('灰阶 0/10/25/50/75/100% 与 R/G/B/Y/C/M 纯色；若 100% 白和纯色区无明显亮度提升，检查 HDR 开关是否需要重启，以及系统是否限制了第三方应用峰值亮度。')
+                .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 6 })
+            }
+            .width('100%').alignItems(HorizontalAlign.Start).padding(8).margin({ top: 2, bottom: 8 })
+            .borderRadius(8).backgroundColor('#11161F').border({ width: 1, color: Ui.line })
+          }
           Text('提示：仅 HDR 开关（关 / HDR10 / HDR Vivid）需要重启游戏（交换链格式/色彩空间在启动时确定）。参考白、峰值亮度、亮度曲线在点“应用（无需重启）”后即时生效：present 着色器每帧读取新参考白，渲染线程在帧尾重发 HDR 静态元数据（maxLuminance / MaxCLL / MaxFALL）。应用后可在性能浮窗查看 HDR 状态与 203→xxx nit 详情；系统合成器是否立刻按新 maxLuminance 调整背光取决于驱动实现，若观感未变可开关一次 HDR 或重启确认。')
             .fontSize(11).fontColor(Ui.warn).lineHeight(17).margin({ top: 2 })
         }
@@ -1213,6 +1349,21 @@ export struct SettingsPanel {
         .fontSize(11).fontColor(Ui.text3).lineHeight(18).margin({ top: 6 })
       Text(this.lutStatus.length > 0 ? this.lutStatus : '尚未导入 LUT')
         .fontSize(12).fontColor(Ui.text2).lineHeight(18).margin({ top: 8 })
+      Row() {
+        Text('混合强度（原图 ↔ LUT）').fontSize(12).fontColor(Ui.text2)
+        Blank()
+        Text(Math.round(this.lutStrengthDraft * 100) + '%').fontSize(15).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
+      }.width('100%').margin({ top: 8 })
+      Slider({ value: this.lutStrengthDraft, min: 0, max: 1, step: 0.01, style: SliderStyle.OutSet })
+        .width('100%').selectedColor(GameProfile.accent).trackThickness(4).margin({ top: 4 })
+        .onChange((v: number, mode: SliderChangeMode) => {
+          this.lutStrengthDraft = Math.round(v * 100) / 100;
+          if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+            this.pick('lut_strength', this.lutStrengthDraft.toFixed(2));
+          }
+        })
+      Text('0% = 只看原图，50% = 原图与 LUT 各半，100% = 完全 LUT（默认）。只有 3D LUT 开启时生效，应用「无需重启」后即时生效。')
+        .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 2 })
       Row() {
         GameButton({
           label: this.importingLut ? '正在读取…' : '导入 .cube LUT 文件',
@@ -1272,7 +1423,8 @@ export struct SettingsPanel {
             ForEach(PRESETS, (p: Preset) => { this.presetCard(p) }, (p: Preset) => p.name)
           }
         }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1)
-        // Fixed at the right edge of the top bar so the showcase option is always visible without scrolling presets.
+        // Fixed at the right edge of the top bar so the showcase option and the RT switch are always visible.
+        this.rayTraceCard()
         this.previewCard()
       }.width('100%').margin({ bottom: 10 })
       if (this.pendingPreset.length > 0) {

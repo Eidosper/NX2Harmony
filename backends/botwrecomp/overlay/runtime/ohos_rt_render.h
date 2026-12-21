@@ -20,16 +20,17 @@ typedef struct OhosRtCapParam {
 // --- scene G-buffer pass lifecycle (exec.c begin_pass / vk_end_pass_at) ---
 bool ohos_rt_render_scene_begin(void);
 void ohos_rt_render_scene_end(void *cmd, void *depthImage, int depthFmt, uint32_t dw, uint32_t dh, uint32_t dsamples,
-                              void *normalImage, int normalFmt, uint32_t nw, uint32_t nh);
+                              void *normalImage, int normalFmt, uint32_t nw, uint32_t nh,
+                              void *materialImage, int materialFmt, uint32_t mw, uint32_t mh);
 bool ohos_rt_render_capture_active(void);
 
 // Capture the camera VP rows (u+32..47 of the scene UBO, same source as ohos_fg_capture_vp) and the clip-space
 // epilogue flags of the draw, so the capture variant can map clip -> camera-relative world.
 void ohos_rt_render_capture_vp(const float *u, uint32_t size, int flip_y, int flip_x, int depth_minus_one);
 
-// Capture the sun shadow pass' light VP (same scene UBO layout while drawing the RS_SHADOW depth cascade) and
-// derive the directional light's travel direction for RT Shadow from its view-space row.
-void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size);
+// Capture the sun shadow pass' light VP (same scene UBO layout while drawing the square shadow cascade depth target)
+// and derive the directional light's travel direction for RT Shadow from its view-space row.
+void ohos_rt_render_capture_shadow_vp(const float *u, uint32_t size, int width, int height);
 
 // True when the capture variant should be attempted for this draw (scene pass active, RT effective, VP known).
 bool ohos_rt_render_capture_wanted(void);
@@ -47,9 +48,22 @@ void ohos_rt_render_draw_abort(void);
 bool ohos_rt_render_cap_buffer_info(void *outBuf, uint64_t *outOff, uint64_t *outRange);
 
 // --- scene composite hook (exec.c scene_upscale) ---
+// Deferred single-RT-per-frame flow: scene G-buffer passes only accumulate captured meshes and the latest
+// depth/normal images; the expensive copy + BLAS/TLAS + XEG VisibleMask runs once in ohos_rt_render_ao_mask_prepare()
+// from the composite command buffer (BOTW splits the main G-buffer across many render passes per presented frame).
+bool ohos_rt_render_ao_mask_available(void);             // a fresh mask is pending or already prepared this frame
+void *ohos_rt_render_ao_mask_prepare(void *cmd);         // VkCommandBuffer -> VkImageView or NULL
 void *ohos_rt_render_ao_mask_view(void);   // VkImageView or NULL when no fresh mask this frame
 float ohos_rt_render_ao_strength(void);    // 0..1
 float ohos_rt_render_shadow_strength(void);  // 0..1 (0: shadow term disabled)
+
+// --- RT-P3 reflection (water / wet ground prototype; gated by rt_reflection_strength > 0) ---
+// Must be called after ohos_rt_render_ao_mask_prepare() with the current lit scene view (the pre-upscale scene
+// texture sampled by the game's final composite). Runs ray-gen -> XEG RTReflection -> screen-space resolve compute
+// passes and returns a quarter-res RGBA16F reflection colour image view (alpha = reflective water coverage) or NULL.
+bool ohos_rt_render_reflection_wanted(void);
+void *ohos_rt_render_reflection_resolve(void *cmd, void *sceneView);
+float ohos_rt_render_reflection_strength(void);  // 0..1
 
 // --- diagnostics / overlay ---
 void ohos_rt_render_stats(uint32_t *meshes, uint32_t *frame_meshes, uint32_t *frame_verts, uint64_t *bytes_blas,

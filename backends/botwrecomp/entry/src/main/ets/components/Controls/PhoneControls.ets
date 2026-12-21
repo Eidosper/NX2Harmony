@@ -29,9 +29,12 @@ export struct PhoneControls {
   @Prop editMode: boolean = false;
   @State private customLocal: string = '';
   onCustomMove: (data: string) => void = () => {};
+  onSelectKey: (mask: number, label: string) => void = () => {};
   private dragMask: number = 0;
   private dragStartX: number = 0;
   private dragStartY: number = 0;
+  private dragBase: Map<number, PadPoint> = new Map<number, PadPoint>();
+  private dragMasks: number[] = [];
 
   aboutToAppear(): void { this.customLocal = this.customPositions; }
   private syncCustom(): void { this.customLocal = this.customPositions; }
@@ -78,9 +81,7 @@ export struct PhoneControls {
   private keyX(k: KeySpec): number { return this.x(this.keyFraction(k).x, this.keyW(k)); }
   private keyY(k: KeySpec): number { return this.y(this.keyFraction(k).y, this.keyH(k)); }
 
-  private withPosition(k: KeySpec, fx: number, fy: number): string {
-    const map = this.parsePositions(this.customLocal);
-    map.set(k.mask, new PadPoint(Math.max(0, Math.min(1, fx)), Math.max(0, Math.min(1, fy))));
+  private serializePositions(map: Map<number, PadPoint>): string {
     const keys: KeySpec[] = this.standard ? STANDARD_KEYS : ACTION_KEYS;
     const parts: string[] = [];
     for (let i = 0; i < keys.length; i++) {
@@ -91,20 +92,49 @@ export struct PhoneControls {
     return parts.join(';');
   }
 
+  private withPosition(k: KeySpec, fx: number, fy: number): string {
+    const map = this.parsePositions(this.customLocal);
+    map.set(k.mask, new PadPoint(Math.max(0, Math.min(1, fx)), Math.max(0, Math.min(1, fy))));
+    return this.serializePositions(map);
+  }
+
+  private isDpadMask(mask: number): boolean {
+    return mask === 8192 || mask === 4096 || mask === 16384 || mask === 32768;
+  }
+
   private panStart(k: KeySpec): void {
     this.dragMask = k.mask;
     this.dragStartX = this.keyX(k);
     this.dragStartY = this.keyY(k);
+    this.dragBase = new Map<number, PadPoint>();
+    this.dragMasks = [];
+    // The four D-pad directions move as one cross; every other key moves alone.
+    const keys: KeySpec[] = this.standard ? STANDARD_KEYS : ACTION_KEYS;
+    const group = this.isDpadMask(k.mask);
+    const parsed = this.parsePositions(this.customLocal);
+    for (let i = 0; i < keys.length; i++) {
+      const kk = keys[i];
+      if (group ? this.isDpadMask(kk.mask) : kk.mask === k.mask) {
+        this.dragMasks.push(kk.mask);
+        const p = parsed.get(kk.mask);
+        this.dragBase.set(kk.mask, p !== undefined ? new PadPoint(p.x, p.y) : new PadPoint(kk.x, kk.y));
+      }
+    }
+    this.onSelectKey(k.mask, k.label);
   }
 
   private panUpdate(k: KeySpec, ev: GestureEvent): void {
     if (this.dragMask !== k.mask) return;
-    const w = this.keyW(k), h = this.keyH(k);
-    const nx = Math.max(0, Math.min(this.areaWidth - w, this.dragStartX + ev.offsetX));
-    const ny = Math.max(0, Math.min(this.areaHeight - h, this.dragStartY + ev.offsetY));
-    const fx = (nx + w / 2) / Math.max(1, this.areaWidth);
-    const fy = (ny + h / 2) / Math.max(1, this.areaHeight);
-    const data = this.withPosition(k, fx, fy);
+    const dx = ev.offsetX / Math.max(1, this.areaWidth);
+    const dy = ev.offsetY / Math.max(1, this.areaHeight);
+    const map = this.parsePositions(this.customLocal);
+    for (let i = 0; i < this.dragMasks.length; i++) {
+      const mask = this.dragMasks[i];
+      const base = this.dragBase.get(mask);
+      if (base === undefined) continue;
+      map.set(mask, new PadPoint(Math.max(0, Math.min(1, base.x + dx)), Math.max(0, Math.min(1, base.y + dy))));
+    }
+    const data = this.serializePositions(map);
     this.customLocal = data;
     this.onCustomMove(data);
   }
@@ -129,6 +159,7 @@ export struct PhoneControls {
         .onActionEnd(() => { this.dragMask = 0; })
         .onActionCancel(() => { this.dragMask = 0; })
     )
+    .onClick(() => { if (this.editMode) this.onSelectKey(k.mask, k.label); })
   }
 
   build() {

@@ -18,6 +18,7 @@ import { GameButton, StatusChip } from '../common/Widgets';
 import { badge } from '../common/Icons';
 import { runtimeGameVersion, screenLongSide, screenShortSide, screenMaxRefreshHz } from '../common/Device';
 import { loadSeedStats } from '../diagnostics/SeedStats';
+import { importPipelineSeed, SeedImportSummary } from '../diagnostics/DiagExport';
 
 class TabItem {
   key: string;
@@ -41,6 +42,10 @@ struct Index {
   @State seedUses: number = 0;
   @State seedRtCount: number = 0;
   @State seedRtUses: number = 0;
+  @State seedImportPending: boolean = false;
+  @State wizardHidden: boolean = false;
+  @State wizardBusy: boolean = false;
+  @State wizardMsg: string = '';
   @State focusGroup: string = '';
   @State focusTick: number = 0;
   @State saveSlots: number = 0;
@@ -130,11 +135,13 @@ struct Index {
       const str = loadSeedStats(filesDir, true);
       this.seedRtCount = str.count;
       this.seedRtUses = str.usesTotal;
+      this.seedImportPending = st.importPending || str.importPending;
     } catch (e) {
       this.seedCount = 0;
       this.seedUses = 0;
       this.seedRtCount = 0;
       this.seedRtUses = 0;
+      this.seedImportPending = false;
     }
     try {
       this.saveSlots = new SaveStore(filesDir, this.context().cacheDir).currentSlots().length;
@@ -236,6 +243,63 @@ struct Index {
     }.width('100%')
   }
 
+  private wizardVisible(): boolean {
+    const launches = parseInt(this.settings.get('launch_count')) || 1;
+    return this.dataSize >= 0 && !this.wizardHidden && launches <= 3 &&
+      this.seedCount === 0 && this.seedRtCount === 0;
+  }
+
+  private async pickWizardSeed(): Promise<void> {
+    if (this.wizardBusy) return;
+    this.wizardBusy = true;
+    try {
+      const context = this.context();
+      const sum: SeedImportSummary = await importPipelineSeed(context);
+      if (sum.picked) {
+        this.wizardMsg = '已选择社区种子：' + sum.name + '（' + (sum.rt ? '光追' : '非光追') +
+          '），下次以对应模式开始游戏时自动合并。';
+        this.getUIContext().getPromptAction().showToast({ message: '种子已准备好，下次启动合并' });
+      } else {
+        this.wizardMsg = '已取消选择';
+      }
+      this.checkData();
+    } catch (e) {
+      this.wizardMsg = '导入失败：' + ((e as Error).message ?? String(e));
+    }
+    this.wizardBusy = false;
+  }
+
+  @Builder
+  private precompileWizard() {
+    Column() {
+      Row() {
+        Text('首次预编译向导').fontSize(13).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
+        Blank()
+        Text('隐藏').fontSize(11).fontColor(Ui.text3).onClick(() => { this.wizardHidden = true; })
+      }.width('100%')
+      Text((this.dataSize >= 0 ? '✓' : '○') + ' 1. 游戏数据：' + (this.dataSize >= 0 ? '已就绪' : '未推送') +
+        '  ' + ((this.seedCount > 0 || this.seedRtCount > 0 || this.seedImportPending) ? '✓' : '○') +
+        ' 2. 管线种子：' + (this.seedCount > 0 || this.seedRtCount > 0 ? '已收集' :
+          (this.seedImportPending ? '已导入，待下次启动合并' : '未收集（可导入社区 .bws）')) +
+        '  ○ 3. 开始游戏')
+        .fontSize(11).fontColor(Ui.text2).lineHeight(17).margin({ top: 6 })
+      Text('先进入游戏会自动收集管线，首次进新区域可能编译着色器。也可以先导入社区分享的 .bws 种子减少卡顿；种子不会改动存档。')
+        .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 4 })
+      Row({ space: 8 }) {
+        GameButton({ label: this.wizardBusy ? '正在读取…' : '导入 .bws 种子', active: !this.wizardBusy,
+          onTap: () => { this.pickWizardSeed(); } })
+        GameButton({ label: '直接开始游戏', primary: true, onTap: () => { this.askStart(); } })
+      }.margin({ top: 6 })
+      if (this.wizardMsg.length > 0) {
+        Text(this.wizardMsg).fontSize(10).fontColor(Ui.text2).lineHeight(15).margin({ top: 4 })
+      }
+    }
+    .width('100%').alignItems(HorizontalAlign.Start)
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 }).margin({ top: 4, bottom: 6 })
+    .borderRadius({ topLeft: 12, bottomRight: 12, topRight: 4, bottomLeft: 4 })
+    .backgroundColor(alpha(GameProfile.accent, 0.10)).border({ width: 1, color: alpha(GameProfile.accent, 0.45) })
+  }
+
   @Builder
   private directStartToggle() {
     Row({ space: 6 }) {
@@ -330,6 +394,9 @@ struct Index {
         Column({ space: 12 }) {
           this.hero()
           this.chips()
+          if (this.wizardVisible()) {
+            this.precompileWizard()
+          }
           Blank()
           if (this.message.length > 0) {
             Text(this.message).fontSize(12).fontColor(Ui.bad)

@@ -18,6 +18,9 @@
 #include <unistd.h>
 #include <vector>
 
+#include "save_editor_core.h"
+#include "save_inventory.h"
+
 namespace {
 
 char g_files[768] = {0};
@@ -118,17 +121,17 @@ void UpdateExpectedFpsFromIni(void) {
 
 void ApplyRuntimeEnv(void) {
     if (!g_files[0]) return;
-    char ini[1200], mode[32] = "handheld", native_code[16] = "0";
+    char ini[1200], mode[32] = "handheld", native_code[16] = "1";
     std::snprintf(ini, sizeof ini, "%s/android/totkrecompandroid.ini", g_files);
     setenv("LARECOMP_SETTINGS", ini, 1);
     ReadIniValue(ini, "console_mode", mode, sizeof mode);
     setenv("LARECOMP_HANDHELD", std::strcmp(mode, "docked") == 0 ? "0" : "1", 1);
-    // Native ARM64 game execution is hugely faster than the static recompilation for CPU-bound 120 fps, but it is
-    // still experimental on OHOS: keep static (0) as the safe default and let the settings page opt in per launch.
+    // Native ARM64 game execution is now the default: it is much faster than static recompilation for CPU-bound
+    // 120 fps and passed real-device checks. An explicit native_code=0 in the ini/env still selects static mode.
     ReadIniValue(ini, "native_code", native_code, sizeof native_code);
     setenv("LARECOMP_NATIVE", std::strcmp(native_code, "1") == 0 ? "1" : "0", 1);
     // Performance switches exposed on the Settings page so tomorrow's device debugging can A/B them without pushing
-    // env files. All default on except native code; env-dev*.txt still overrides them (LoadEnvFiles runs last).
+    // env files. All default on; env-dev*.txt still overrides them (LoadEnvFiles runs last).
     char val[16] = "1";
     ReadIniValue(ini, "async_render", val, sizeof val);
     setenv("LARECOMP_VK_ASYNC", std::strcmp(val, "0") == 0 ? "0" : "1", 1);
@@ -300,8 +303,8 @@ napi_value Start(napi_env env, napi_callback_info info) {
         ConfigureLegacyData(files);
     }
     setenv("LARECOMP_NO_LAUNCHER", "1", 1);
-    // Execution mode: static recompiled totkgame.so by default; the settings page's native_code=1 (or
-    // LARECOMP_NATIVE=1 in env-dev*.txt) selects TOTKDroid's native ARM64 code path for performance testing.
+    // Execution mode: native ARM64 code execution by default (the settings page can opt out with native_code=0;
+    // LARECOMP_NATIVE in env-dev*.txt can override for A/B diagnostics).
     // Runtime settings come from the ArkTS Settings page's totkrecompandroid.ini (LARECOMP_SETTINGS); env.txt and
     // env-dev*.txt are loaded afterwards and can override any runtime variable for A/B diagnostics.
     ApplyRuntimeEnv();
@@ -734,6 +737,306 @@ napi_value StartLoadTest(napi_env env, napi_callback_info info) {
     return BoolVal(env, true);
 }
 
+// ---- Save editor (progress.sav) ---------------------------------------------------------------------------------
+// Pure logic lives in save_editor_core.h (host-tested separately); these wrappers pass the absolute progress.sav
+// path from ArkTS (filesDir isn't known to this module before totk.start) and return small JSON documents.
+std::string JsonEscape(const char *s) {
+    std::string out;
+    if (!s) return out;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (*p < 0x20) {
+                    char b[8];
+                    std::snprintf(b, sizeof b, "\\u%04x", *p);
+                    out += b;
+                } else {
+                    out += (char)*p;
+                }
+        }
+    }
+    return out;
+}
+
+std::string JsonNumber(double v) {
+    if (!std::isfinite(v)) v = 0;
+    char b[48];
+    std::snprintf(b, sizeof b, "%.12g", v);
+    return b;
+}
+
+napi_value SaveInspect(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    char path[1200] = {0};
+    if (argc < 1 || !ArgString(env, arg, path, sizeof path) || !path[0])
+        return MakeString(env, "{\"ok\":false,\"error\":\"bad path\",\"fields\":[]}");
+    totk_save::InspectResult r = totk_save::InspectPath(path);
+    if (!r.ok) {
+        std::string j = "{\"ok\":false,\"error\":\"" + JsonEscape(r.error.c_str()) + "\",\"fields\":[]}";
+        return MakeString(env, j.c_str());
+    }
+    std::string j = "{\"ok\":true,\"error\":\"\",\"size\":" + JsonNumber((double)r.size) + ",\"worn\":" +
+                    JsonNumber(r.worn) + ",\"fields\":[";
+    for (size_t i = 0; i < r.fields.size(); i++) {
+        const totk_save::FieldInfo &f = r.fields[i];
+        if (i) j += ",";
+        j += "{\"key\":\"" + JsonEscape(f.key.c_str()) + "\",\"group\":\"" + JsonEscape(f.group.c_str()) +
+             "\",\"isFloat\":" + (f.is_float ? "true" : "false") + ",\"value\":" + JsonNumber(f.value) +
+             ",\"min\":" + JsonNumber(f.min_value) + ",\"max\":" + JsonNumber(f.max_value) +
+             ",\"step\":" + JsonNumber(f.step) + ",\"editable\":" + (f.editable ? "true" : "false") +
+             ",\"note\":\"" + JsonEscape(f.note.c_str()) + "\"}";
+    }
+    j += "]}";
+    return MakeString(env, j.c_str());
+}
+
+std::string GetStdString(napi_env env, napi_value v) {
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, v, nullptr, 0, &len) != napi_ok) return std::string();
+    std::string out(len, '\0');
+    size_t got = 0;
+    if (len > 0 && napi_get_value_string_utf8(env, v, &out[0], len + 1, &got) != napi_ok) return std::string();
+    out.resize(got);
+    return out;
+}
+
+void ReadEditsObject(napi_env env, napi_value obj, std::map<std::string, double> *edits) {
+    napi_valuetype edits_type = napi_undefined;
+    napi_typeof(env, obj, &edits_type);
+    if (edits_type != napi_object) return;
+    auto read_number = [&](const char *key, double *out) -> bool {
+        bool has = false;
+        if (napi_has_named_property(env, obj, key, &has) != napi_ok || !has) return false;
+        napi_value v = nullptr;
+        if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, v, &t);
+        if (t == napi_number) return napi_get_value_double(env, v, out) == napi_ok;
+        if (t == napi_string) {
+            char b[64] = {0};
+            if (!ArgString(env, v, b, sizeof b)) return false;
+            char *end = nullptr;
+            double d = std::strtod(b, &end);
+            if (end == b) return false;
+            *out = d;
+            return true;
+        }
+        return false;
+    };
+    size_t n = 0;
+    const totk_save::ScalarDef *sd = totk_save::ScalarDefs(&n);
+    for (size_t i = 0; i < n; i++) {
+        double v = 0;
+        if (read_number(sd[i].key, &v)) (*edits)[sd[i].key] = v;
+    }
+    const totk_save::SlotDef *sl = totk_save::SlotDefs(&n);
+    for (size_t i = 0; i < n; i++) {
+        double v = 0;
+        if (read_number(sl[i].key, &v)) (*edits)[sl[i].key] = v;
+    }
+    const totk_save::ItemDef *it = totk_save::ItemDefs(&n);
+    for (size_t i = 0; i < n; i++) {
+        double v = 0;
+        if (read_number(it[i].key, &v)) (*edits)[it[i].key] = v;
+    }
+}
+
+std::string ApplyResultJson(const totk_save::ApplyResult &r) {
+    return "{\"ok\":" + std::string(r.ok ? "true" : "false") + ",\"error\":\"" +
+           JsonEscape(r.error.c_str()) + "\",\"changes\":" + JsonNumber(r.changes) +
+           ",\"fields\":" + JsonNumber(r.fields) + ",\"repaired\":" + JsonNumber(r.repaired) + "}";
+}
+
+napi_value SaveApply(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    char path[1200] = {0};
+    if (argc < 1 || !ArgString(env, args[0], path, sizeof path) || !path[0])
+        return MakeString(env, "{\"ok\":false,\"error\":\"bad path\"}");
+    bool repair = false;
+    if (argc >= 3) napi_get_value_bool(env, args[2], &repair);
+    std::map<std::string, double> edits;
+    if (argc >= 2) ReadEditsObject(env, args[1], &edits);
+    totk_save::ApplyResult r = totk_save::ApplyPath(path, edits, repair);
+    std::string j = ApplyResultJson(r);
+    return MakeString(env, j.c_str());
+}
+
+napi_value SaveOps(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    char path[1200] = {0};
+    if (argc < 1 || !ArgString(env, args[0], path, sizeof path) || !path[0])
+        return MakeString(env, "{\"ok\":false,\"error\":\"bad path\"}");
+    std::string ops;
+    if (argc >= 2) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, args[1], &t);
+        if (t == napi_string) ops = GetStdString(env, args[1]);
+    }
+    std::map<std::string, double> edits;
+    if (argc >= 3) ReadEditsObject(env, args[2], &edits);
+    bool repair = false;
+    if (argc >= 4) napi_get_value_bool(env, args[3], &repair);
+    totk_save::ApplyResult r = totk_save::ApplyWithOpsPath(path, edits, ops, repair);
+    std::string j = ApplyResultJson(r);
+    return MakeString(env, j.c_str());
+}
+
+napi_value SaveInventory(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    char path[1200] = {0};
+    if (argc < 1 || !ArgString(env, arg, path, sizeof path) || !path[0])
+        return MakeString(env, "{\"ok\":false,\"error\":\"bad path\",\"stacks\":[],\"gears\":[],\"armors\":[]}");
+    totk_save::InventoryInfo r = totk_save::InspectInventoryPath(path);
+    if (!r.ok) {
+        std::string j = "{\"ok\":false,\"error\":\"" + JsonEscape(r.error.c_str()) +
+                        "\",\"stacks\":[],\"gears\":[],\"armors\":[]}";
+        return MakeString(env, j.c_str());
+    }
+    std::string j = "{\"ok\":true,\"error\":\"\",\"size\":" + JsonNumber((double)r.size) +
+                    ",\"caps\":{\"Weapon\":" + JsonNumber(r.cap_weapon) + ",\"Bow\":" +
+                    JsonNumber(r.cap_bow) + ",\"Shield\":" + JsonNumber(r.cap_shield) +
+                    "},\"stacks\":[";
+    for (size_t i = 0; i < r.stacks.size(); i++) {
+        const totk_save::StackSlotInfo &s = r.stacks[i];
+        if (i) j += ",";
+        j += "{\"pouch\":\"" + JsonEscape(s.pouch.c_str()) + "\",\"slot\":" + JsonNumber(s.slot) +
+             ",\"id\":\"" + JsonEscape(s.id.c_str()) + "\",\"count\":" + JsonNumber(s.count) +
+             ",\"editable\":" + (s.editable ? "true" : "false") +
+             ",\"removable\":" + (s.removable ? "true" : "false") + "}";
+    }
+    j += "],\"gears\":[";
+    for (size_t i = 0; i < r.gears.size(); i++) {
+        const totk_save::GearSlotInfo &g = r.gears[i];
+        if (i) j += ",";
+        j += "{\"pouch\":\"" + JsonEscape(g.pouch.c_str()) + "\",\"slot\":" + JsonNumber(g.slot) +
+             ",\"id\":\"" + JsonEscape(g.id.c_str()) + "\",\"life\":" + JsonNumber(g.life) +
+             ",\"maxLife\":" + JsonNumber(g.max_life) + ",\"effectHash\":" + JsonNumber((double)g.effect_hash) +
+             ",\"effect\":\"" + JsonEscape(g.effect.c_str()) + "\",\"effectValue\":" +
+             JsonNumber(g.effect_value) + ",\"fuse\":\"" + JsonEscape(g.fuse.c_str()) +
+             "\",\"extraLife\":" + JsonNumber(g.extra_life) + ",\"recordExtraLife\":" +
+             JsonNumber(g.record_extra_life) + ",\"locked\":" + (g.locked ? "true" : "false") +
+             ",\"removable\":" + (g.removable ? "true" : "false") + "}";
+    }
+    j += "],\"armors\":[";
+    for (size_t i = 0; i < r.armors.size(); i++) {
+        const totk_save::ArmorSlotInfo &a = r.armors[i];
+        if (i) j += ",";
+        j += "{\"slot\":" + JsonNumber(a.slot) + ",\"id\":\"" + JsonEscape(a.id.c_str()) +
+             "\",\"worn\":" + (a.worn ? "true" : "false") + ",\"removable\":" +
+             (a.removable ? "true" : "false") + "}";
+    }
+    j += "],\"towers\":{\"available\":" + std::string(r.has_towers ? "true" : "false") + ",\"items\":[";
+    for (size_t i = 0; i < r.towers.size(); i++) {
+        const totk_save::TowerInfo &t = r.towers[i];
+        if (i) j += ",";
+        j += "{\"n\":" + JsonNumber(t.n) + ",\"on\":" + (t.on ? "true" : "false") +
+             ",\"locked\":" + (t.locked ? "true" : "false") + "}";
+    }
+    j += "]}}";
+    return MakeString(env, j.c_str());
+}
+
+// ---- Cheat VM bridge (cheatvm.c in libmain.so) -------------------------------------------------------------------
+// The Atmosphère-format cheat engine lives in the game runtime; these wrappers only resolve its C exports and build
+// JSON for the ArkTS panel. Before the game page loads libmain.so every query returns a safe "runtime not loaded".
+napi_value CheatState(napi_env env, napi_callback_info) {
+    using LoadedFn = bool (*)(void);
+    using CountFn = int (*)(void);
+    using StrFn = const char *(*)(void);
+    using NameFn = const char *(*)(int);
+    using OnFn = bool (*)(int);
+    using UsableFn = bool (*)(int, const char **);
+    using ActiveFn = int (*)(void);
+    LoadedFn loadedFn = RuntimeSym<LoadedFn>("cheatvm_loaded");
+    CountFn countFn = RuntimeSym<CountFn>("cheatvm_count");
+    StrFn fileFn = RuntimeSym<StrFn>("cheatvm_file");
+    StrFn folderFn = RuntimeSym<StrFn>("cheatvm_folder");
+    StrFn buildFn = RuntimeSym<StrFn>("cheatvm_build_id");
+    NameFn nameFn = RuntimeSym<NameFn>("cheatvm_name");
+    NameFn sectionFn = RuntimeSym<NameFn>("cheatvm_section");
+    OnFn onFn = RuntimeSym<OnFn>("cheatvm_on");
+    UsableFn usableFn = RuntimeSym<UsableFn>("cheatvm_usable");
+    ActiveFn activeFn = RuntimeSym<ActiveFn>("cheatvm_active_count");
+    if (!loadedFn || !countFn || !nameFn || !sectionFn || !onFn || !usableFn) {
+        return MakeString(env,
+                          "{\"runtime\":false,\"loaded\":false,\"count\":0,\"active\":0,\"file\":\"\",\"folder\":\"\","
+                          "\"buildId\":\"277178b7dba1b6d4\",\"items\":[]}");
+    }
+    bool loaded = loadedFn();
+    int count = loaded ? countFn() : 0;
+    int active = loaded && activeFn ? activeFn() : 0;
+    const char *folder = folderFn ? folderFn() : "";
+    const char *bid = buildFn ? buildFn() : "";
+    std::string j = std::string("{\"runtime\":true,\"loaded\":") + (loaded ? "true" : "false") +
+                    ",\"count\":" + JsonNumber(count) + ",\"active\":" + JsonNumber(active) + ",\"file\":\"" +
+                    JsonEscape(loaded && fileFn ? fileFn() : "") + "\",\"folder\":\"" +
+                    JsonEscape(folder) + "\",\"buildId\":\"" +
+                    JsonEscape(bid[0] ? bid : "277178b7dba1b6d4") + "\",\"items\":[";
+    for (int i = 0; i < count; i++) {
+        const char *why = nullptr;
+        bool usable = usableFn(i, &why);
+        if (i) j += ",";
+        j += "{\"i\":" + JsonNumber(i) + ",\"section\":\"" + JsonEscape(sectionFn ? sectionFn(i) : "") +
+             "\",\"name\":\"" + JsonEscape(nameFn(i)) + "\",\"on\":" + (onFn(i) ? "true" : "false") +
+             ",\"usable\":" + (usable ? "true" : "false") + ",\"why\":\"" + JsonEscape(why ? why : "") + "\"}";
+    }
+    j += "]}";
+    return MakeString(env, j.c_str());
+}
+
+napi_value CheatSet(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t index = -1;
+    bool on = false;
+    if (argc < 2 || napi_get_value_int32(env, args[0], &index) != napi_ok ||
+        napi_get_value_bool(env, args[1], &on) != napi_ok)
+        return BoolVal(env, false);
+    using SetFn = void (*)(int, bool);
+    using OnFn = bool (*)(int);
+    SetFn setFn = RuntimeSym<SetFn>("cheatvm_set");
+    OnFn onFn = RuntimeSym<OnFn>("cheatvm_on");
+    if (!setFn || !onFn || index < 0) return BoolVal(env, false);
+    setFn((int)index, on);
+    return BoolVal(env, onFn((int)index) == on);
+}
+
+napi_value CheatDisableAll(napi_env env, napi_callback_info) {
+    using DisableFn = void (*)(void);
+    DisableFn fn = RuntimeSym<DisableFn>("cheatvm_disable_all");
+    if (!fn) return BoolVal(env, false);
+    fn();
+    return BoolVal(env, true);
+}
+
+napi_value CheatReload(napi_env env, napi_callback_info) {
+    using ReloadFn = void (*)(void);
+    ReloadFn fn = RuntimeSym<ReloadFn>("cheatvm_request_reload");
+    if (!fn) return BoolVal(env, false);
+    fn();
+    return BoolVal(env, true);
+}
+
+napi_value CheatActive(napi_env env, napi_callback_info) {
+    using ActiveFn = int (*)(void);
+    ActiveFn fn = RuntimeSym<ActiveFn>("cheatvm_active_count");
+    return Num(env, fn ? (double)fn() : 0.0);
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     // The runtime must not try to open its own start screen; the ArkTS launcher is the only start screen and
     // libmain.so is loaded later by SDL3 when the game page's XComponent surface is created.
@@ -760,6 +1063,15 @@ napi_value Init(napi_env env, napi_value exports) {
         {"startLoadTest", nullptr, StartLoadTest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onTextInput", nullptr, OnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"textInputDone", nullptr, TextInputDone, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"saveInspect", nullptr, SaveInspect, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"saveApply", nullptr, SaveApply, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"saveInventory", nullptr, SaveInventory, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"saveOps", nullptr, SaveOps, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatState", nullptr, CheatState, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatSet", nullptr, CheatSet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatDisableAll", nullptr, CheatDisableAll, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatReload", nullptr, CheatReload, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatActive", nullptr, CheatActive, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof desc / sizeof *desc, desc);
     return exports;

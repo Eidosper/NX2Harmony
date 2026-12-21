@@ -1325,9 +1325,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
                                             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
-                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024}};  // (LARECOMP_FEEDBACK_INPUT_ATT)
+                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024},
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048}};  // (reflection compute)
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 7, .pPoolSizes = sizes};
+                                             .poolSizeCount = 8, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -2846,7 +2847,7 @@ static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
 static TexBackend *pass_fg_depth;  // OHOS frame generation: scene G-buffer depth target of the open pass
-static TexBackend *pass_rt_depth, *pass_rt_normal;  // OHOS ray tracing (RT-P1/P2a): scene G-buffer targets, if captured
+static TexBackend *pass_rt_depth, *pass_rt_normal, *pass_rt_mat;  // OHOS ray tracing (RT-P1/P2a/P3): scene G-buffer targets, if captured
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
 static void vk_end_pass_at(int line) {
@@ -2863,11 +2864,13 @@ static void vk_end_pass_at(int line) {
             ohos_fg_scene_depth((void *)pass_cb, (void *)fd->image, (int)fd->format, fd->width, fd->height, fd->samples);
     }
     if (pass_rt_depth || pass_rt_normal) {  // RT-P1/P2a: copy G-buffer depth/normal, build BLAS/TLAS, run XEG RTAO
-        TexBackend *rd = pass_rt_depth, *rn = pass_rt_normal;
-        pass_rt_depth = pass_rt_normal = NULL;
+        TexBackend *rd = pass_rt_depth, *rn = pass_rt_normal, *rm = pass_rt_mat;
+        pass_rt_depth = pass_rt_normal = pass_rt_mat = NULL;
         if (rd && rn && rd->image && rn->image)
             ohos_rt_render_scene_end((void *)pass_cb, (void *)rd->image, (int)rd->format, rd->width, rd->height, rd->samples,
-                                     (void *)rn->image, (int)rn->format, rn->width, rn->height);
+                                     (void *)rn->image, (int)rn->format, rn->width, rn->height,
+                                     rm && rm->image ? (void *)rm->image : NULL, rm ? (int)rm->format : -1,
+                                     rm ? rm->width : 0, rm ? rm->height : 0);
     }
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
@@ -2961,7 +2964,7 @@ static void begin_pass(void) {
     pipeline_dirty = true;
     vk_end_pass();
     pass_fg_depth = NULL;
-    pass_rt_depth = pass_rt_normal = NULL;
+    pass_rt_depth = pass_rt_normal = pass_rt_mat = NULL;
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
         pass_fg_depth = st.rt.depth->backend;  // OHOS frame generation: the scene G-buffer's depth (copied at pass end)
@@ -2974,6 +2977,7 @@ static void begin_pass(void) {
             ohos_rt_render_scene_begin()) {  // OHOS ray tracing: capture draws of this G-buffer pass
             pass_rt_depth = rt_d;
             pass_rt_normal = rt_n;
+            pass_rt_mat = st.rt.color[0]->backend;  // material-class target (water = 22 via rt_water_material)
         }
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
@@ -9920,7 +9924,8 @@ static void draw_(CmdRec *r, bool indexed) {
     // from whose row 2 the runtime derives the sun's travel direction for XEG RT Shadow.
     if (st.ubuf[0][5].addr && st.rt.ncolor == 0 && st.rt.depth &&
         vk_texture_scale_group(st.rt.depth) != RS_SCENE)
-        ohos_rt_render_capture_shadow_vp((const float *)(uintptr_t)st.ubuf[0][5].addr, (uint32_t)st.ubuf[0][5].size);
+        ohos_rt_render_capture_shadow_vp((const float *)(uintptr_t)st.ubuf[0][5].addr, (uint32_t)st.ubuf[0][5].size,
+                                         (int)st.rt.depth->width, (int)st.rt.depth->height);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     {   // LARECOMP_LOG_RT=<w>x<h>[:<fmt hex>][+<w>x<h>[:<fmt>]...][,<max>[,<from frame>]]: draws into one color target of
         // those guest sizes (and formats), described as in a debug frame, with the frame number (the pause menu's
@@ -11311,7 +11316,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 10 };  // (7: the Color pass; 8 reserved for RT mask; 9: RT AO composite) (OHOS RT-P2a)
+enum { POST_IMAGES = 12 };  // (7: the Color pass; 8 reserved for RT mask; 9: RT AO composite; 10: RT reflection composite)
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -11625,7 +11630,10 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
                        0.0f, 0, 0, 0, 0};
         VkImageView ci_[3] = {v};
         if (lut_on) {
-            pc[3] = 1.0f;
+            float ls = g_settings.lut_strength;
+            if (ls < 0.0f) ls = 0.0f;
+            if (ls > 1.0f) ls = 1.0f;
+            pc[3] = ls;
             pc[4] = (float)g_lut_n;
             pc[5] = g_lut_dmin;
             pc[6] = g_lut_dmax;
@@ -11665,10 +11673,11 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     bool mode_up = mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1 || mode == UPSCALE_HARMONY;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1, mode_up = true;
-    VkImageView rt_ao = (VkImageView)ohos_rt_render_ao_mask_view();  // RT-P2a: R8G8 mask of this frame, or NULL
-    if (!rt_ao && (!on || !mode_up)) return;  // RT off: unchanged behaviour
-    if (!on && !rt_ao) return;
-    if (!mode_up && !rt_ao) return;
+    bool rt_wanted = ohos_rt_render_ao_mask_available();  // RT-P2a/P2b: fresh mask pending/prepared for this frame
+    VkImageView rt_ao = NULL;
+    if (!rt_wanted && (!on || !mode_up)) return;  // RT off: unchanged behaviour
+    if (!on && !rt_wanted) return;
+    if (!mode_up && !rt_wanted) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11685,16 +11694,28 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         bool same = ow <= b->width + 1 && oh <= b->height + 1;
-        if (same && !rt_ao) return;  // (at its size in the final image already)
+        if (same && !rt_wanted) return;  // (at its size in the final image already)
         if (!same && !mode_up) continue;  // RT AO only: cannot upscale without an upscaler configured
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
         vk_end_pass();
         VkCommandBuffer cb = vk_cmd();
-        float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
-        VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
+        VkImageView scene_view = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (rt_wanted && !rt_ao) {
+            // Deferred once-per-frame work: copy G-buffer, build BLAS/TLAS, run XEG VisibleMask.
+            rt_ao = (VkImageView)ohos_rt_render_ao_mask_prepare((void *)cb);
+            if (!rt_ao) {
+                rt_wanted = false;
+                if (!mode_up || same) return;
+            }
+        }
+        VkImageView rt_refl = NULL;
+        if (rt_ao && ohos_rt_render_reflection_wanted())
+            rt_refl = (VkImageView)ohos_rt_render_reflection_resolve((void *)cb, (void *)scene_view);
+        float iw = (float)b->width, ih = (float)b->height;
+        VkImageView in[3] = {scene_view};
         TexBackend *o;
         if (same) {
             // RT-P2a: 1:1 scene (no upscaler): composite AO straight from the scene into a post copy.
@@ -11737,6 +11758,14 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
             post_pass(cb, rt_ao_fs, ci, 2, o2, pc, false);
             o = o2;
         }
+        }
+        if (rt_refl) {  // RT-P3: blend resolved water/wet reflections over the upscaled scene
+            TexBackend *o3 = post_image(10, ow, oh, b->format);
+            VkImageView ci[3] = {post_view(o), rt_refl};
+            float pc[8] = {1.0f / (float)ow, 1.0f / (float)oh, ohos_rt_render_reflection_strength(), 0, 0, 0, 0, 0};
+            gp_mark(cb, "scene rt reflection composite %ux%u", ow, oh);
+            post_pass(cb, "rt_reflect_composite.frag", ci, 2, o3, pc, false);
+            o = o3;
         }
         vk_full_barrier(cb);
         scene_up.t = t;

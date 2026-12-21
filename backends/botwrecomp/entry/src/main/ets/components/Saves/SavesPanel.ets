@@ -3,6 +3,7 @@
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SaveStore, SaveSlot, SaveBackup, formatTime } from './SaveStore';
+import { SaveEditor, SaveFieldValue, SaveSnapshot } from './SaveEditor';
 import { badge, icon } from '../../common/Icons';
 import { Ui, alpha } from '../../common/Theme';
 import { GameProfile } from '../../common/GameProfile';
@@ -18,6 +19,12 @@ export struct SavesPanel {
   @State failed: boolean = false;
   @State selectedSlot: number = -1;
   @State targetPick: boolean = false;
+  @State editSlot: number = -1;
+  @State editFields: SaveFieldValue[] = [];
+  @State editVersion: number = 0;
+  @State editMessage: string = '';
+  @State editFailed: boolean = false;
+  @State editSession: number = 0;
   @Prop cheatsOn: boolean = false;
   onChanged: () => void = () => {};
 
@@ -92,6 +99,69 @@ export struct SavesPanel {
       this.say('删除失败：' + ((e as Error).message ?? String(e)), true);
     }
     this.refresh();
+  }
+
+  // ---- 应用内数值编辑（1.9.0 Switch game_data.sav） ------------------------------------------------
+  private openEditor(): void {
+    if (this.selectedSlot < 0 || this.busy) return;
+    if (botw.isStarted()) { this.say('游戏正在运行，重新打开应用后再编辑存档', true); return; }
+    const dir = this.store().slotDir(this.selectedSlot);
+    if (dir === undefined) { this.say('槽位 ' + this.selectedSlot + ' 没有 game_data.sav', true); return; }
+    try {
+      const snap: SaveSnapshot = SaveEditor.read(dir + '/game_data.sav');
+      this.editFields = snap.fields;
+      this.editSlot = this.selectedSlot;
+      this.editMessage = '';
+      this.editFailed = false;
+      this.editSession++;
+    } catch (e) {
+      this.say('读取数值失败：' + ((e as Error).message ?? String(e)), true);
+    }
+  }
+
+  private setEditorText(index: number, text: string): void {
+    const arr: SaveFieldValue[] = this.editFields.slice();
+    if (index < 0 || index >= arr.length) return;
+    arr[index].text = text;
+    this.editFields = arr;
+  }
+
+  private confirmEditor(): void {
+    if (this.editSlot < 0 || this.busy) return;
+    const slot = this.editSlot;
+    this.getUIContext().showAlertDialog({
+      title: '写入槽位 ' + slot + '？',
+      message: '只会改动你修改的数值字段，其他字节保持不变。写入前会先自动备份全部存档；写入后需要重新进入游戏并读取该存档才生效，不能撤销当前会话。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '写入', action: () => { this.commitEditor(slot); } }
+    });
+  }
+
+  private commitEditor(slot: number): void {
+    if (botw.isStarted()) { this.say('游戏正在运行，重新打开应用后再编辑存档', true); return; }
+    const dir = this.store().slotDir(slot);
+    if (dir === undefined) { this.say('槽位 ' + slot + ' 没有 game_data.sav', true); return; }
+    this.busy = true;
+    try {
+      const copy = this.editFields.slice();
+      const backup = this.store().backup('before-save-edit');
+      if (backup.length === 0) throw new Error('自动备份未生成，已取消写入');
+      const n = SaveEditor.apply(dir + '/game_data.sav', copy);
+      this.editMessage = n > 0 ? ('已写入 ' + n + ' 项，需重新读取该存档生效；已备份：' + backup) : '数值没有变化，未写入（已备份：' + backup + '）';
+      this.editFailed = false;
+      this.say('槽位 ' + slot + '：' + this.editMessage, false);
+      if (n > 0) {
+        this.editSlot = -1;
+        this.editFields = [];
+      }
+      this.refresh();
+    } catch (e) {
+      const msg = (e as Error).message ?? String(e);
+      this.editMessage = '写入失败：' + msg;
+      this.editFailed = true;
+      this.say('写入失败：' + msg, true);
+    }
+    this.busy = false;
   }
 
   private say(text: string, failed: boolean): void {
@@ -217,6 +287,8 @@ export struct SavesPanel {
           }.width('100%')
           Row({ space: 8 }) {
             GameButton({ label: '导出此槽', badgeName: 'export', active: !this.busy, onTap: () => { this.exportSelectedSlot(); } })
+            GameButton({ label: '编辑数值', badgeName: 'settings', primary: this.editSlot !== this.selectedSlot,
+              active: !this.busy, onTap: () => { this.openEditor(); } })
             GameButton({ label: '复制到…', active: !this.busy, onTap: () => { this.targetPick = !this.targetPick; } })
             GameButton({ label: '删除此槽', active: !this.busy, onTap: () => { this.confirmDeleteSelected(); } })
           }.margin({ top: 6 })
@@ -242,6 +314,46 @@ export struct SavesPanel {
         .borderRadius({ topLeft: 14, bottomRight: 14, topRight: 6, bottomLeft: 6 })
         .backgroundColor(alpha(GameProfile.accent, 0.10))
         .border({ width: 1, color: alpha(GameProfile.accent, 0.45) })
+      }
+      if (this.editSlot === this.selectedSlot && this.editFields.length > 0) {
+        Column() {
+          Row() {
+            Text('编辑槽位 ' + this.editSlot + ' 数值（1.9.0 实验性）').fontSize(13).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
+            Blank()
+            Text('写入前自动备份').fontSize(10).fontColor(Ui.ok)
+          }.width('100%')
+          Text('只支持 BOTW 1.9.0 Switch 存档（0x4730）；只改下方数值，不改 caption.sav、地图点位、背包结构或文件头尾。写入后进入游戏重新读取该槽位生效。')
+            .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 4, bottom: 6 })
+          ForEach(this.editFields, (f: SaveFieldValue, idx: number) => {
+            if (f.present) {
+              Row() {
+                Column() {
+                  Text(f.label).fontSize(12).fontColor(Ui.text2)
+                  Text(f.note).fontSize(9).fontColor(Ui.text3).margin({ top: 1 })
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                TextInput({ text: f.text })
+                  .type((f.key === 'stamina' || f.key === 'current_hearts') ? InputType.NUMBER_DECIMAL : InputType.Number)
+                  .width(104).height(34).fontSize(13).fontColor(Ui.text).textAlign(TextAlign.Center)
+                  .backgroundColor('#222C3E').borderRadius(8).margin({ left: 8 })
+                  .onChange((v: string) => { this.setEditorText(idx, v); })
+              }
+              .width('100%').alignItems(VerticalAlign.Center)
+              .padding({ top: 5, bottom: 5 })
+            }
+          }, (f: SaveFieldValue) => f.key + '_' + this.editSession)
+          Row({ space: 8 }) {
+            GameButton({ label: '保存修改…', primary: true, active: !this.busy, onTap: () => { this.confirmEditor(); } })
+            GameButton({ label: '取消', active: !this.busy, onTap: () => { this.editSlot = -1; this.editFields = []; } })
+          }.margin({ top: 6 })
+          if (this.editMessage.length > 0) {
+            Text(this.editMessage).fontSize(11).fontWeight(FontWeight.Bold)
+              .fontColor(this.editFailed ? Ui.bad : Ui.ok).margin({ top: 6 })
+          }
+        }
+        .width('100%').alignItems(HorizontalAlign.Start)
+        .padding({ left: 12, right: 12, top: 10, bottom: 10 }).margin({ top: 6, bottom: 4 })
+        .borderRadius({ topLeft: 14, bottomRight: 14, topRight: 6, bottomLeft: 6 })
+        .backgroundColor(alpha(Ui.card2, 0.9)).border({ width: 1, color: alpha(GameProfile.accent, 0.65) })
       }
       if (this.message.length > 0) {
         Text(this.message).fontSize(12).fontWeight(FontWeight.Bold).fontColor(this.failed ? Ui.bad : Ui.ok).margin({ top: 6 })

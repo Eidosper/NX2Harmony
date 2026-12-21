@@ -23,7 +23,12 @@ $readelf = Join-Path $sdk 'llvm\bin\llvm-readelf.exe'
 foreach ($t in $clang, $sysroot, $ndkLib) { if (-not (Test-Path $t)) { throw "missing $t (set TOTK_DEVECO to your DevEco Studio folder)" } }
 foreach ($t in "$sdl\include\SDL3", "$sdl\lib\libSDL3.so") { if (-not (Test-Path $t)) { throw "missing shared SDL3 OHOS dependency: $t" } }
 if (-not (Test-Path $src)) { throw "missing $src" }
-if (-not $Force -and (Test-Path $outSo) -and ((Get-Item $outSo).LastWriteTime -ge (Get-Item $src).LastWriteTime)) {
+# totk_napi.cpp pulls in save_editor_core.h / save_inventory.h / save_durability.inc, so the up-to-date check
+# must include every local header/inc in the cpp directory, not just the .cpp timestamp.
+$srcDir = Split-Path $src -Parent
+$deps = @(Get-ChildItem -LiteralPath $srcDir -File | Where-Object { $_.Extension -in '.h', '.hpp', '.inc' })
+$newestDep = ($deps + @(Get-Item -LiteralPath $src) | Measure-Object -Property LastWriteTime -Maximum).Maximum
+if (-not $Force -and (Test-Path $outSo) -and ((Get-Item $outSo).LastWriteTime -ge $newestDep)) {
     "up to date $outSo"
     exit 0
 }

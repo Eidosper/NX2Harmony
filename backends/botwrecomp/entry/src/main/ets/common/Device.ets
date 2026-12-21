@@ -32,7 +32,7 @@ export function logDisplayHdr(tag: string): number {
       // (API unavailable: keep defaults)
     }
     const peakNits = Math.round(sdrNits * maxHeadroom);
-    setDisplayHdrInfo(mask, peakNits, formats !== undefined);
+    setDisplayHdrInfo(mask, peakNits, formats !== undefined, Math.round(sdrNits), maxHeadroom);
     hilog.info(0x4D47, 'NGDisplay',
       '%{public}s: hdrFormats=%{public}s mask=%{public}d sdrNits=%{public}d maxHeadroom=%{public}s peakNits=%{public}d',
       tag, formats === undefined ? 'undefined' : JSON.stringify(formats), mask, Math.round(sdrNits),

@@ -7,14 +7,22 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 // Requested by the user (BOTW_RAYTRACING env or botwrecomp_launcher.ini raytracing=on/1/true).
-// Cached after the first call: turning RT on or off requires restarting the game.
+// The ini value is read once; a running game can still turn RT OFF immediately through the in-game RayTrace
+// switch (hotapply.c -> ohos_rt_set_requested(false)). Turning it back on inside the same session reuses the
+// initialized RT objects when they exist; the preferred path for enabling remains "apply and restart" so the
+// RT pipeline-seed namespace is selected at startup.
 bool ohos_rt_requested(void);
+
+// Live switch for the current session (called by hotapply.c). Disabling is atomic for the render thread: every
+// RT hook gates on ohos_rt_requested()/ohos_rt_effective() and returns without recording GPU work.
+void ohos_rt_set_requested(bool on);
 
 // Requested effect mode: RT_MODE_OFF / RT_MODE_AO (default when requested).
 enum {
@@ -27,8 +35,23 @@ const char *ohos_rt_mode_name(int mode);
 // RTAO strength 0..100 (ini rt_ao_strength, default 70).
 int ohos_rt_ao_strength(void);
 
-// RT Shadow composite strength 0..100 (ini rt_shadow_strength, default 100; 0 keeps XEG shadow channel off).
+// RT Shadow composite strength 0..100 (ini rt_shadow_strength, default 40; 0 keeps XEG shadow channel off).
 int ohos_rt_shadow_strength(void);
+// RT Reflection (water / wet ground prototype) composite strength 0..100 (ini rt_reflection_strength, default 0 = off).
+int ohos_rt_reflection_strength(void);
+// G-buffer material ID treated as reflective water (ini rt_water_material, default 22).
+int ohos_rt_water_material(void);
+// Rain wet-ground reflection: comma-separated G-buffer material IDs (ini rt_wet_materials; empty = off until verified
+// on device) and their blend scale 0..100 (ini rt_wetness, default 35). The water material is always included at full
+// strength. Bit mask layout: bit (id & 31) in word (id >> 5), 8 words = IDs 0..255.
+void ohos_rt_reflection_mask(uint32_t out_mask[8]);
+int ohos_rt_wetness(void);
+int ohos_rt_wet_material_count(void);
+// Temporal blend factor (ini rt_temporal_blend, 0.01..1.0, default 0.20: faster convergence than 0.075).
+float ohos_rt_temporal_blend(void);
+// Shadow ray range (ini rt_shadow_tmax default 45, rt_shadow_cull default 50).
+float ohos_rt_shadow_tmax(void);
+float ohos_rt_shadow_cull(void);
 
 // RT-P0 capability probe results, set by ohos_xeg_probe().
 void ohos_rt_set_hw_support(bool vk_rt, bool xeg_rt_any, bool xeg_rt_shadow_ao, bool xeg_rt_reflection, bool xeg_rtgi);

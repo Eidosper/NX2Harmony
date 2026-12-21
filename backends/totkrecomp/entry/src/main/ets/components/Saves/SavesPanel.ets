@@ -3,6 +3,8 @@
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SaveStore, SaveSlot, SaveBackup, formatTime } from './SaveStore';
+import { SaveEditorPanel } from './SaveEditorPanel';
+import { InventoryEditorPanel } from './InventoryEditorPanel';
 import { badge, icon } from '../../common/Icons';
 import { Ui, alpha } from '../../common/Theme';
 import { GameProfile } from '../../common/GameProfile';
@@ -16,6 +18,8 @@ export struct SavesPanel {
   @State busy: boolean = false;
   @State message: string = '';
   @State failed: boolean = false;
+  @State editing: number = -1;
+  @State editingInv: number = -1;
   onChanged: () => void = () => {};
 
   private store(): SaveStore {
@@ -88,6 +92,30 @@ export struct SavesPanel {
     this.refresh();
   }
 
+  private openEditor(index: number): void {
+    if (totk.isStarted()) { this.say('游戏正在运行，重新打开应用后再修改存档', true); return; }
+    this.message = '';
+    this.failed = false;
+    this.editing = index;
+  }
+
+  private openInventory(index: number): void {
+    if (totk.isStarted()) { this.say('游戏正在运行，重新打开应用后再修改存档', true); return; }
+    this.message = '';
+    this.failed = false;
+    this.editingInv = index;
+  }
+
+  @Builder
+  private slotAction(label: string, onTap: () => void) {
+    Text(label).fontSize(11).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
+      .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+      .borderRadius({ topLeft: 9, bottomRight: 9, topRight: 4, bottomLeft: 4 })
+      .backgroundColor(alpha(GameProfile.accent, 0.14))
+      .border({ width: 1, color: alpha(GameProfile.accent, 0.5) })
+      .onClick(() => { onTap(); })
+  }
+
   @Builder
   private slotCard(s: SaveSlot) {
     Row() {
@@ -95,9 +123,13 @@ export struct SavesPanel {
       Column() {
         Text('存档位 ' + s.index).fontSize(14).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
         Text(formatTime(s.time)).fontSize(11).fontColor(Ui.text3).margin({ top: 2 })
-      }.alignItems(HorizontalAlign.Start)
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Column({ space: 4 }) {
+        this.slotAction('数值', () => { this.openEditor(s.index); })
+        this.slotAction('物品/装备', () => { this.openInventory(s.index); })
+      }.alignItems(HorizontalAlign.End)
     }
-    .padding({ left: 10, right: 14, top: 8, bottom: 8 })
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
     .margin({ right: 8, bottom: 8 })
     .borderRadius({ topLeft: 14, bottomRight: 14, topRight: 6, bottomLeft: 6 })
     .backgroundColor(Ui.card2)
@@ -129,35 +161,57 @@ export struct SavesPanel {
 
   build() {
     Column() {
-      SectionTitle({ badgeName: 'save', title: '当前存档', note: this.slots.length > 0 ? this.slots.length + ' 个存档位' : '' })
-      if (this.slots.length === 0) {
-        Text('还没有存档：开始游戏并存一次档后会出现在这里').fontSize(12).fontColor(Ui.text3).margin({ bottom: 8 })
-      } else {
-        Flex({ wrap: FlexWrap.Wrap }) {
-          ForEach(this.slots, (s: SaveSlot) => { this.slotCard(s) }, (s: SaveSlot) => String(s.index) + ':' + s.time)
-        }
-      }
-      Row({ space: 10 }) {
-        GameButton({ label: '导出存档', badgeName: 'export', active: !this.busy, onTap: () => { this.exportSaves(); } })
-        GameButton({ label: '导入存档', badgeName: 'import', active: !this.busy, onTap: () => { this.importSaves(); } })
-        if (this.busy) { LoadingProgress().width(26).height(26).color(GameProfile.accent) }
-      }.margin({ top: 4, bottom: 6 })
-      Text('导出为 zip，存到你选的位置；导入可以用本应用导出的 zip，也可以用存档管理工具导出的整套存档（含 ' +
-        GameProfile.saveExample + '）。')
-        .fontSize(11).fontColor(Ui.text3)
-      if (this.message.length > 0) {
-        Text(this.message).fontSize(12).fontWeight(FontWeight.Bold).fontColor(this.failed ? Ui.bad : Ui.ok).margin({ top: 6 })
-      }
-      SectionTitle({ badgeName: 'restore', title: '自动备份', note: '保留最近 10 份' }).margin({ top: 14 })
-      Text('每次开始游戏前、导入和恢复前都会自动备份。').fontSize(11).fontColor(Ui.text3).margin({ bottom: 4 })
-      Scroll() {
-        Column() {
-          if (this.backups.length === 0) {
-            Text('还没有备份').fontSize(13).fontColor(Ui.text3)
+      if (this.editing >= 0) {
+        SaveEditorPanel({
+          slotIndex: this.editing,
+          onBack: () => {
+            this.editing = -1;
+            this.message = '';
+            this.failed = false;
+            this.refresh();
           }
-          ForEach(this.backups, (b: SaveBackup) => { this.backupRow(b) }, (b: SaveBackup) => b.name)
-        }.width('100%').alignItems(HorizontalAlign.Start)
-      }.layoutWeight(1).scrollBar(BarState.Off).align(Alignment.Top).edgeEffect(EdgeEffect.Spring)
+        })
+      } else if (this.editingInv >= 0) {
+        InventoryEditorPanel({
+          slotIndex: this.editingInv,
+          onBack: () => {
+            this.editingInv = -1;
+            this.message = '';
+            this.failed = false;
+            this.refresh();
+          }
+        })
+      } else {
+        SectionTitle({ badgeName: 'save', title: '当前存档', note: this.slots.length > 0 ? this.slots.length + ' 个存档位' : '' })
+        if (this.slots.length === 0) {
+          Text('还没有存档：开始游戏并存一次档后会出现在这里').fontSize(12).fontColor(Ui.text3).margin({ bottom: 8 })
+        } else {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.slots, (s: SaveSlot) => { this.slotCard(s) }, (s: SaveSlot) => String(s.index) + ':' + s.time)
+          }
+        }
+        Row({ space: 10 }) {
+          GameButton({ label: '导出存档', badgeName: 'export', active: !this.busy, onTap: () => { this.exportSaves(); } })
+          GameButton({ label: '导入存档', badgeName: 'import', active: !this.busy, onTap: () => { this.importSaves(); } })
+          if (this.busy) { LoadingProgress().width(26).height(26).color(GameProfile.accent) }
+        }.margin({ top: 4, bottom: 6 })
+        Text('导出为 zip，存到你选的位置；导入可以用本应用导出的 zip，也可以用存档管理工具导出的整套存档（含 ' +
+          GameProfile.saveExample + '）。')
+          .fontSize(11).fontColor(Ui.text3)
+        if (this.message.length > 0) {
+          Text(this.message).fontSize(12).fontWeight(FontWeight.Bold).fontColor(this.failed ? Ui.bad : Ui.ok).margin({ top: 6 })
+        }
+        SectionTitle({ badgeName: 'restore', title: '自动备份', note: '保留最近 10 份' }).margin({ top: 14 })
+        Text('每次开始游戏前、导入和恢复前都会自动备份。').fontSize(11).fontColor(Ui.text3).margin({ bottom: 4 })
+        Scroll() {
+          Column() {
+            if (this.backups.length === 0) {
+              Text('还没有备份').fontSize(13).fontColor(Ui.text3)
+            }
+            ForEach(this.backups, (b: SaveBackup) => { this.backupRow(b) }, (b: SaveBackup) => b.name)
+          }.width('100%').alignItems(HorizontalAlign.Start)
+        }.layoutWeight(1).scrollBar(BarState.Off).align(Alignment.Top).edgeEffect(EdgeEffect.Spring)
+      }
     }
     .width('100%').height('100%')
     .alignItems(HorizontalAlign.Start)

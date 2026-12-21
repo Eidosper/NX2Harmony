@@ -99,9 +99,9 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('console_mode', '性能', '主机模式', 'handheld',
     [new Choice('handheld', '掌机'), new Choice('docked', '底座')],
     '掌机：1280×720 性能档；底座：1600×900，更清晰也更吃性能（由 NAPI 转为 LARECOMP_HANDHELD）'),
-  new SettingOption('native_code', '性能', '原生代码执行（实验）', '0',
+  new SettingOption('native_code', '性能', '原生代码执行（实验）', '1',
     [new Choice('0', '关（静态重编，稳定）'), new Choice('1', '开（原生 ARM64，高性能）')],
-    '直接运行游戏原生 ARM64 代码，CPU 开销远低于静态重编，是 120Hz 的关键路径；OHOS 上尚需真机验证，默认关闭，改动后重启游戏页生效', V_143),
+    '直接运行游戏原生 ARM64 代码，CPU 开销远低于静态重编，是 120Hz 的关键路径；现已设为默认开启，改动后重启游戏页生效；若遇兼容性异常可切回静态重编', V_143),
   new SettingOption('async_render', '性能', '异步渲染线程（实验）', '1',
     [new Choice('1', '开（vk-render 线程）'), new Choice('0', '关（游戏线程同步转译）')],
     '把 NVN→Vulkan 命令转译和提交放到独立 vk-render 线程（上游异步路径 + sync lag）；默认开，若卡死/花屏可先关它对照', V_143),
@@ -187,6 +187,9 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('movie_decoder', '画面', '过场视频解码', 'auto',
     [new Choice('auto', '系统解码器（硬件优先）'), new Choice('libvpx', '内置 libvpx 软件解码')],
     '过场 WebM（VP9）默认优先用 HarmonyOS AVCodec 硬件解码，初始化失败自动回退内置 libvpx；若硬解花屏/无声可强制内置 libvpx 对照。写入 env.txt 的 LARECOMP_MOVIE_DECODER，下次启动游戏生效', V_143),
+  new SettingOption('cutscenes_60', '画面', '过场 60 帧', 'off',
+    [new Choice('off', '关（实时过场保持 30 帧）'), new Choice('on', '开（实时过场跟随当前帧率）')],
+    '解除实时渲染过场/事件的 30 帧限制，按当前帧率上限运行（帧率上限需高于 30）；预渲染 WebM 过场仍保持 30 fps，避免画面跑在声音前面。写入 env.txt 的 LARECOMP_CUTSCENE_FPS30（开=0，关=1），下次启动游戏生效', V_143),
   new SettingOption('hdr', '画面', 'HDR 输出（实验）', 'off',
     [new Choice('off', '关（SDR，默认）'), new Choice('hdr10', 'HDR10（BT.2020 + PQ）'), new Choice('vivid', 'HDR Vivid（不支持自动降 HDR10）')],
     '10-bit 交换链 + BT.2020/PQ 终屏转换 + 静态元数据；Vivid 优先用鸿蒙原生 Vivid 元数据，屏幕/驱动不支持时自动回退 SDR 并记 [hdr] 日志。切换 HDR 模式需重开游戏页；亮度曲线/参考白/峰值可在「HDR 亮度调校」中设置并热应用', V_143),
@@ -266,7 +269,7 @@ const RESTART_KEYS: Set<string> = new Set<string>([
   'fps_cap', 'render_res', 'console_mode', 'native_code', 'async_render', 'tiler_opts', 'render_pin', 'game_pin',
   'opengtx', 'heap_file', 'ubo_direct', 'feedback_inplace', 'frame_gen', 'raytracing', 'pipe_prewarm', 'pipe_prewarm_max',
   'far_clamp', 'shadow_cascades', 'point_shadows', 'shadows', 'scale_filter', 'shader_int32',
-  'upscaler', 'sharpness', 'aa', 'aspect', 'output_res', 'movie_decoder', 'hdr', 'lut', 'lut_strength',
+  'upscaler', 'sharpness', 'aa', 'aspect', 'output_res', 'movie_decoder', 'cutscenes_60', 'hdr', 'lut', 'lut_strength',
   'face_buttons', 'look_speed', 'stick_deadzone', 'volume', 'game_language',
   'debug_mode', 'perf_profile', 'perf_pace',
 ]);
@@ -603,6 +606,8 @@ export class TotkSettings {
     out.push('TOTK_OHOS_GYRO_FLIP=' + (this.get('gyro') === 'flip' ? '1' : '0'));
     out.push('TOTK_OHOS_LOOK_DEADZONE=' + this.runtimeDeadzone().toFixed(2));
     out.push('LARECOMP_MOVIE_DECODER=' + (this.get('movie_decoder') === 'libvpx' ? 'software' : 'hardware'));
+    // 0: real-time cutscenes follow the chosen frame rate; pre-rendered WebM movies keep their fixed 30 fps hold.
+    out.push('LARECOMP_CUTSCENE_FPS30=' + (this.get('cutscenes_60') === 'on' ? '0' : '1'));
     return out;
   }
 

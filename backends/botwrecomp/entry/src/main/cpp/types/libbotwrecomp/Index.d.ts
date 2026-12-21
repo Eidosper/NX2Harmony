@@ -104,3 +104,24 @@ export interface CheatVmStatusResult {
 export const cheatVmStatus: () => CheatVmStatusResult;
 export const cheatVmSet: (index: number, on: boolean) => boolean;
 export const cheatVmReload: () => boolean;
+// OHOS in-process memory scanner (runtime/ohos_memscan.c; solo world only).
+export interface MemScanStatusResult {
+  scanning: boolean;
+  count: number;
+  pct: number;
+  message: string;
+}
+export interface MemScanHit {
+  index: number;
+  addr: number;
+  value: number;
+  type: number;
+  frozen: boolean;
+}
+export const memScanStart: (type: number, mode: number, v1: number, v2: number) => boolean;
+export const memScanNext: (mode: number, v1: number, v2: number) => boolean;
+export const memScanStatus: () => MemScanStatusResult;
+export const memScanGet: (index: number) => MemScanHit;
+export const memScanList: (limit: number) => MemScanHit[];
+export const memScanSet: (index: number, value: number, mode: number) => boolean;  // mode: 0 write once, 1 freeze, 2 unfreeze
+export const memScanClear: () => boolean;

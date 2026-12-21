@@ -6,7 +6,22 @@
 // 10-bit BT.2020/PQ HDR10/HDR Vivid output (requires restart); stage-two/three items (HarmonyOS upscaling/frame
 // generation, ray tracing, LUT) remain placeholders where noted.
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { loadXegStats, xegSpatialReady, xegFrameGenReady, xegRayTracingReady } from '../../diagnostics/XegStats';
+
+// Phones (including foldables such as the 3K+ tri-fold) only offer the meaningful output choices: full-screen
+// native fit, 1/2 native, and 4K under 画质预览. Fixed 540p–2K output scales stay available on HarmonyOS PC/2-in-1.
+export function isPhoneDevice(): boolean {
+  try {
+    return deviceInfo.deviceType === 'phone';
+  } catch (e) {
+    return false;
+  }
+}
+
+export function phoneOutputAllowed(value: string): boolean {
+  return value === 'auto' || value === 'half' || value === '2160';
+}
 
 let gCapClampNotice = '';
 export function capabilityClampNotice(): string { return gCapClampNotice; }
@@ -14,18 +29,25 @@ export function capabilityClampNotice(): string { return gCapClampNotice; }
 let gDisplayHdrMask = 0;
 let gDisplayHdrNits = 0;
 let gDisplayHdrKnown = false;
+let gDisplayHdrSdrNits = 0;
+let gDisplayHdrMaxHeadroom = 1;
 
 // Filled by common/Device.ets from display.getDefaultDisplaySync().hdrFormats / getBrightnessInfo(); written to
 // botwrecomp_launcher.ini so the runtime's performance overlay can show panel capabilities next to HDR status.
 // known=false means the display API did not return hdrFormats (unknown capability: do NOT treat as "unsupported").
-export function setDisplayHdrInfo(mask: number, nits: number, known: boolean = true): void {
+export function setDisplayHdrInfo(mask: number, nits: number, known: boolean = true, sdrNits: number = 0,
+  maxHeadroom: number = 1): void {
   gDisplayHdrMask = mask;
   gDisplayHdrNits = nits;
   gDisplayHdrKnown = known;
+  gDisplayHdrSdrNits = sdrNits;
+  gDisplayHdrMaxHeadroom = maxHeadroom;
 }
 export function displayHdrMask(): number { return gDisplayHdrMask; }
 export function displayHdrPeakNits(): number { return gDisplayHdrNits; }
 export function displayHdrKnown(): boolean { return gDisplayHdrKnown; }
+export function displayHdrSdrNits(): number { return gDisplayHdrSdrNits; }
+export function displayHdrMaxHeadroom(): number { return gDisplayHdrMaxHeadroom; }
 
 export class Choice {
   value: string;
@@ -98,11 +120,12 @@ export const OPTIONS: SettingOption[] = [
     [new Choice('off', '关（锁定最高分辨率）'), new Choice('on', '开（最高值的 50%–100% 自动升降）')],
     '关：锁定上方「渲染最高分辨率」不动；开：以所选最高分辨率为上限，按帧时间与 GPU 负载在 50%–100% 间自动升降（如 2K 上限时在 720p–1440p 间变化）'),
   new SettingOption('output', '性能', '输出分辨率', 'auto',
-    [new Choice('auto', '自动适配屏幕（最高 2K）'), new Choice('half', '1/2 本机（随画面比例）'),
-      new Choice('1440', '2K（2560×1440）'), new Choice('2160', '4K（3840×2160，仅画质预览）'),
-      new Choice('1080', '1080p（1920×1080）'), new Choice('900', '900p（1600×900）'),
-      new Choice('720', '720p（1280×720）'), new Choice('540', '540p（960×540）')],
-    '最终上屏图像（场景 + HUD）的最高行数；自动档按 16:9 适配屏幕并封顶 2K（1440 行），「1/2 本机」使用与屏幕上游戏画面相同的半分辨率算法（折叠屏按受限边一半），低于此值可省 GPU；4K 输出（3840×2160）仅在开启「画质预览」后可选，会先把最终画面升到 4K 再缩到屏幕（或与 4K 渲染配合 1:1 输出），默认灰置'),
+    [new Choice('auto', '全屏（贴合屏幕原生分辨率）'), new Choice('half', '1/2 本机（半分辨率）'),
+      new Choice('2160', '4K（3840×2160，仅画质预览）'),
+      new Choice('1440', '2K（2560×1440，仅 PC）'), new Choice('1080', '1080p（1920×1080，仅 PC）'),
+      new Choice('900', '900p（1600×900，仅 PC）'), new Choice('720', '720p（1280×720，仅 PC）'),
+      new Choice('540', '540p（960×540，仅 PC）')],
+    '最终上屏图像（场景 + HUD）的大小。手机/折叠屏只保留三个有意义的选项：全屏（按 16:9 贴合窗口原生像素输出，不再封顶 2K，3K/3K+ 屏就按屏幕实际分辨率出图）、1/2 本机（半分辨率）、4K（仅画质预览）；固定 540p–2K 窗口档位仅鸿蒙 PC/2-in-1 显示。3D 场景的渲染分辨率在「最高分辨率」里单独设置，与本项独立'),
   new SettingOption('core_turns', '性能', '核心轮转调度（实验）', 'off',
     [new Choice('on', '开'), new Choice('off', '关')],
     '模拟器核心 0–2 线程轮流执行的实验开关；默认关闭，开启会显著拖慢读档与场景加载，仅用于排查帧调度'),
@@ -167,7 +190,27 @@ export const OPTIONS: SettingOption[] = [
     'SMAA 边缘更干净；FXAA 更省；关闭最省但闪烁更明显'),
   new SettingOption('raytracing', '画质', '光线追踪（实验 · RTAO + 阴影）', 'off',
     [new Choice('off', '关（默认）'), new Choice('on', '开（实验 RTAO + RT 阴影，需重启游戏）')],
-    '默认关。开启后运行时在场景 G-buffer 阶段捕获网格并每帧重建 BLAS/TLAS，调用 XEngine 光追 VisibleMask 生成半分辨率 RTAO 与 RT 阴影（单射线、平衡降噪，太阳方向取自游戏阴影级联的灯光 VP），再合成回 3D 场景；反射在后续阶段。需要 Vulkan 光追与 XEG_rt_shadow_ao（按设备探测，不支持时保持关闭）；实验性，帧率可能明显下降'),
+    '默认关。可在右侧顶栏「RayTrace」快捷开关直接切换：关掉会立即停用当前运行的 RT（下一帧生效，性能浮窗同步显示 OFF），重新开启则统一走「应用并重启游戏」以重建 RT 管线与 RT 种子命名空间。开启后运行时在场景 G-buffer 阶段捕获网格并每帧重建 BLAS/TLAS，调用 XEngine 光追 VisibleMask 生成 RTAO 与 RT 阴影，再合成回 3D 场景；设备不支持 Vulkan 光追或 XEG_rt_shadow_ao 时保持关闭；实验性，帧率可能明显下降'),
+  new SettingOption('rt_ao_strength', '画质', 'RT AO 强度（需重启游戏）', '50',
+    [new Choice('0', '0（关）'), new Choice('30', '30（轻）'), new Choice('50', '50（默认）'),
+      new Choice('70', '70（中）'), new Choice('100', '100（重）')],
+    '光线追踪开启时 RTAO 在合成阶段的强度，默认 50。全帧聚合几何后遮罩会比早期局部 pass 覆盖更完整，过高会让草地/暗部发闷；建议 30–50。修改后需重启游戏'),
+  new SettingOption('rt_shadow_strength', '画质', 'RT 阴影强度（需重启游戏）', '20',
+    [new Choice('0', '0（仅 RTAO）'), new Choice('20', '20（默认）'), new Choice('40', '40（中）'),
+      new Choice('60', '60（重）'), new Choice('100', '100（很重）')],
+    '光线追踪开启时 RT 阴影在合成阶段的强度，默认 20；0 会关闭 XEG 阴影通道只保留 RTAO，便于隔离对照。强度只影响画面混合，不改变射线开销；100 对未收敛噪点很敏感且画面明显偏暗，手机端建议 20。修改后需重启游戏'),
+  new SettingOption('rt_reflection_strength', '画质', 'RT 水面反射（实验 · 需重启游戏）', '0',
+    [new Choice('0', '0（关，默认）'), new Choice('40', '40（低）'), new Choice('60', '60（中）'), new Choice('80', '80（高）')],
+    '实验性原型：按 G-buffer 材质 ID（默认 22=水体）标记水面像素，1/4 内部分辨率生成反射射线并调用 XEngine RTReflection，再把命中点投回当前场景颜色做屏幕空间解析与混合。默认关闭；需要 Vulkan 光追 + XEG_rt_reflection，且材质目标探测失败时会自动跳过。修改后需重启游戏'),
+  new NumberOption('rt_wetness', '画质', '雨天湿地面反射强度（需重启游戏）', '35', 0, 100,
+    '与 RT 水面反射配合：下方列出的湿地面材质 ID 按此比例混合反射（水面材质始终 100%）。雨天湿地面/积水材质 ID 尚未在真机日志中确认，默认全为 -1 = 不启用，避免误反射草地与岩面；填入候选 ID 后重启游戏测试，日志会显示 wet_ids 数量与 wetness 比例',
+    V_ALL, 100, '%'),
+  new NumberOption('rt_wet_mat1', '画质', '湿地面材质 ID #1（-1=关，需重启游戏）', '-1', -1, 255,
+    '填入 G-buffer 材质 ID（0–255）作为雨天湿地面/积水反射候选；-1 关闭。与下面两个 ID 去重后一起写入 rt_wet_materials（逗号分隔）', V_ALL, 255, ''),
+  new NumberOption('rt_wet_mat2', '画质', '湿地面材质 ID #2（-1=关，需重启游戏）', '-1', -1, 255,
+    '第二个湿地面材质 ID 候选；-1 关闭', V_ALL, 255, ''),
+  new NumberOption('rt_wet_mat3', '画质', '湿地面材质 ID #3（-1=关，需重启游戏）', '-1', -1, 255,
+    '第三个湿地面材质 ID 候选；-1 关闭。确认材质前建议一次只开一个 ID 并观察画面与日志', V_ALL, 255, ''),
   new SettingOption('sharpness', '画质', '锐化', '20',
     [new Choice('0', '0'), new Choice('20', '20'), new Choice('40', '40'), new Choice('60', '60'),
       new Choice('80', '80'), new Choice('100', '100')],
@@ -202,6 +245,8 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('lut', '画面', '3D LUT 调色', 'off',
     [new Choice('off', '关'), new Choice('on', '开（读取 lut.cube）')],
     '开启后运行时在最终后处理里加载 files/lut.cube（标准 Adobe .cube 3D LUT，建议 17/33/65 网格）并调色；可先点下方「导入 .cube LUT」选择文件。修改后点“应用（无需重启）”即时生效'),
+  new NumberOption('lut_strength', '画面', '3D LUT 混合强度', '1.00', 0.00, 1.00,
+    '0.00 = 原图（不混合），0.50 = 原图与 LUT 各半，1.00 = 完全使用 LUT；只有 3D LUT 开启时生效，即时生效'),
 
   // 操作
   new SettingOption('touch_mode', '操作', '始终显示虚拟手柄', 'off',
@@ -295,7 +340,12 @@ const RESTART_KEYS: Set<string> = new Set<string>([
   'hdr',                // 10-bit swapchain/color-space/device extensions are created at startup; only the mode switch needs a restart
   // hdr_white / hdr_peak / hdr_curve / hdr_gamma / hdr_highlight are live-applied: the present shader reads
   // white_nits every frame and ohos_hdr_poll_live_metadata() re-sends the static metadata on the render thread.
-  'raytracing',         // render pipeline change (stage three)
+  'raytracing',         // on needs a restart (RT pipeline/seed namespace); off is live-disabled by hotapply.c -> ohos_rt_set_requested(false)
+  'rt_ao_strength',     // RT VisibleMask create/composite config is read once at startup; restart required
+  'rt_shadow_strength', // RT VisibleMask create/composite config is read once at startup; restart required
+  'rt_reflection_strength', // RT RTReflection compute pipelines/config read once at startup; restart required
+  'rt_wetness',             // wet-ground reflection blend scale read once at startup; restart required
+  'rt_wet_mat1', 'rt_wet_mat2', 'rt_wet_mat3', // wet-ground material IDs -> rt_wet_materials; restart required
   'movie_decoder',      // movie decoder env/launcher setting read when the movie path initializes
     'face_buttons',       // physical controller mapping cached by ohos_pad.c
   'look_speed',         // swipe camera speed cached by ohos_pad.c
@@ -333,14 +383,14 @@ export class Preset {
 
 const PRESET_KEYS: string[] = ['frame_rate', 'resolution', 'dynamic_res', 'output', 'upscaler', 'antialias', 'shadows', 'aspect'];
 export const PRESETS: Preset[] = [
-  new Preset('流畅', '30 fps · 720p 固定 · SGSR 1 · FXAA · 720p 输出', PRESET_KEYS,
-    ['30', '720', 'off', '720', 'sgsr1', 'fxaa', 'off', 'original']),
-  new Preset('均衡', '30 fps · 900p 固定 · SGSR 1 · SMAA · 自动输出（最高 2K）', PRESET_KEYS,
+  new Preset('流畅', '30 fps · 720p 渲染 · SGSR 1 · FXAA · 原生全屏输出', PRESET_KEYS,
+    ['30', '720', 'off', 'auto', 'sgsr1', 'fxaa', 'off', 'original']),
+  new Preset('均衡', '30 fps · 900p 固定 · SGSR 1 · SMAA · 原生全屏输出', PRESET_KEYS,
     ['30', '900', 'off', 'auto', 'sgsr1', 'smaa', 'on', 'original']),
-  new Preset('画质', '30 fps · 2K（1440p）固定 · FSR 1 · SMAA · 2K 输出', PRESET_KEYS,
-    ['30', '1440', 'off', '1440', 'fsr1', 'smaa', 'on', 'original']),
-  new Preset('高帧率', '120 fps 目标 · 动态最高 2K（1440p）· 2K 输出 · SGSR 1', PRESET_KEYS,
-    ['120', '1440', 'on', '1440', 'sgsr1', 'fxaa', 'off', 'original']),
+  new Preset('画质', '30 fps · 2K（1440p）渲染 · FSR 1 · SMAA · 原生全屏输出', PRESET_KEYS,
+    ['30', '1440', 'off', 'auto', 'fsr1', 'smaa', 'on', 'original']),
+  new Preset('高帧率', '120 fps 目标 · 动态最高 2K（1440p）渲染 · SGSR 1 · 原生全屏输出', PRESET_KEYS,
+    ['120', '1440', 'on', 'auto', 'sgsr1', 'fxaa', 'off', 'original']),
 ];
 
 export class BotwSettings {
@@ -414,7 +464,13 @@ export class BotwSettings {
     s.values.set('pipe_seed_migrated', '1');
     // Safety: 4K / supersampling / texture enhancements are only valid while 画质预览 is on.
     if (s.get('quality_preview') !== 'on') s.disableQualityPreview();
+    // Phones only expose全屏(auto) / 1/2 本机(half) / 4K画质预览(2160); migrate old fixed output scales to auto.
+    s.normalizePhoneOutput();
     return s;
+  }
+
+  private normalizePhoneOutput(): void {
+    if (isPhoneDevice() && !phoneOutputAllowed(this.get('output'))) this.values.set('output', 'auto');
   }
 
   get(key: string): string { return this.values.get(key) ?? ''; }
@@ -446,6 +502,7 @@ export class BotwSettings {
         }
       }
       this.values.delete(QP_BACKUP_KEY);
+      this.normalizePhoneOutput();
       return true;
     } catch (e) {
       this.values.delete(QP_BACKUP_KEY);
@@ -488,6 +545,7 @@ export class BotwSettings {
     if (this.get('supersample') !== '100') this.values.set('supersample', '100');
     this.values.set('anisotropy', 'off');
     this.values.set('texture_lod', 'default');
+    this.normalizePhoneOutput();
   }
 
   // Leaving preview restores the snapshot taken on entry (or clamps to the safe profile for legacy configs without a
@@ -550,6 +608,7 @@ export class BotwSettings {
       'aspect = ' + this.get('aspect'),
       'cutscenes_60 = ' + this.yn('cutscenes_60'),
       'lut = ' + this.yn('lut'),
+      'lut_strength = ' + this.get('lut_strength'),
       'show_fps = ' + this.yn('show_fps'),
       'overlay = ' + this.get('overlay'),
       'overlay_auto_transparent = ' + this.yn('overlay_auto_transparent'),
@@ -572,6 +631,18 @@ export class BotwSettings {
   }
 
   // OHOS launcher preferences (botwrecomp_launcher.ini), read by the movie decoder, ohos_pad.c and the game page.
+  private wetMaterialList(): string {
+    const keys: string[] = ['rt_wet_mat1', 'rt_wet_mat2', 'rt_wet_mat3'];
+    const ids: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const n = Math.round(Number(this.get(keys[i])));
+      if (isNaN(n) || n < 0 || n > 255) continue;
+      const s = String(n);
+      if (ids.indexOf(s) < 0) ids.push(s);
+    }
+    return ids.join(',');
+  }
+
   launcherIni(): string[] {
     const res = this.get('resolution');
     const out = this.get('output');
@@ -602,6 +673,11 @@ export class BotwSettings {
       'diag_keep_mb = ' + this.get('diag_keep'),
       'diag_package = ' + this.get('diag_package'),
       'raytracing = ' + this.yn('raytracing'),
+      'rt_ao_strength = ' + this.get('rt_ao_strength'),
+      'rt_shadow_strength = ' + this.get('rt_shadow_strength'),
+      'rt_reflection_strength = ' + this.get('rt_reflection_strength'),
+      'rt_wetness = ' + this.get('rt_wetness'),
+      'rt_wet_materials = ' + this.wetMaterialList(),
       'cpu_affinity = ' + this.get('cpu_affinity'),
       'game_version = 1.9.0',
     ];
@@ -653,6 +729,7 @@ export class BotwSettings {
         msgs.push('硬件 Vulkan 光追不可用 → 已关闭');
       }
     }
+    this.normalizePhoneOutput();
     return msgs.join('；');
   }
 

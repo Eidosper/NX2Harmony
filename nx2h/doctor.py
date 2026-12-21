@@ -392,17 +392,21 @@ def checks() -> list:
         else:
             out.append(Check("backend", f"{r['name']} 后端（{folder}）", False, str(root), None, again + missing(r["backend"])))
     if ready:
-        root = ready[0][1]   # every backend pins the same totk-android commit (native-harmonyos/UPSTREAM_PIN)
-        # upstream.py needs a real Python: never this app's own exe (sys.executable when packed), which would open
-        # another NX2Harmony window that checks again, and so on
-        if py:
-            up_code = _run([py, "-I", str(root / "native-harmonyos/upstream.py"), "--check"], timeout=60).returncode
-        else:
-            up_code = None
-        if up_code:
-            out += upstream_checks(ready[0][0]["backend"], root, up_code)
-        elif up_code is None:
-            out.append(Check("upstream", "参考仓库 totk-android 在固定提交", False, "先装好上面的 Python 再检查"))
+        # every legacy backend pins the same totk-android commit (native-harmonyos/UPSTREAM_PIN); the recomp backends
+        # (totkrecomp/botwrecomp) pin their own upstream and may be first in games.tsv, so pick a legacy root explicitly
+        legacy = next(((row, root) for row, root in ready if (root / "native-harmonyos/upstream.py").is_file()), None)
+        if legacy:
+            row0, root0 = legacy
+            # upstream.py needs a real Python: never this app's own exe (sys.executable when packed), which would open
+            # another NX2Harmony window that checks again, and so on
+            if py:
+                up_code = _run([py, "-I", str(root0 / "native-harmonyos/upstream.py"), "--check"], timeout=60).returncode
+            else:
+                up_code = None
+            if up_code:
+                out += upstream_checks(row0["backend"], root0, up_code)
+            elif up_code is None:
+                out.append(Check("upstream", "参考仓库 totk-android 在固定提交", False, "先装好上面的 Python 再检查"))
         out += signing_checks(sign_ok, no_jbr)
         bes = [(row, load(row["backend"])(Events(), hdc)) for row, _ in ready]
         for row, be in bes:   # a backend whose steps still to run use seedds/nxnative (Ocarina of Time's shader tools)

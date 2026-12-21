@@ -35,6 +35,17 @@ if (Test-Path (Join-Path $SdlSource '.git')) {
     }
 }
 
+# BOTWRecomp local patch: report the selected 30/60/120 fps tier to ArkUI via SetExpectedFrameRateRange so the
+# display can switch refresh rate. Idempotent: skipped when the marker is already in the SDL source.
+$sdlCore = Join-Path $SdlSource 'src\core\openharmony\SDL_openharmony.c'
+$fpsPatch = Join-Path $here 'sdl-openharmony-expected-fps.patch'
+if ((Test-Path $sdlCore) -and (Test-Path $fpsPatch) -and
+    -not (Select-String -LiteralPath $sdlCore -Pattern 'BOTWRECOMP_EXPECTED_FPS' -Quiet)) {
+    & git -C $SdlSource apply --whitespace=nowarn $fpsPatch
+    if ($LASTEXITCODE -ne 0) { throw "failed to apply $fpsPatch to $SdlSource" }
+    Write-Output "applied SDL OHOS expected-frame-rate patch"
+}
+
 $sdk = Join-Path $DevEcoRoot 'sdk\default\openharmony\native'
 $cmake = Join-Path $sdk 'build-tools\cmake\bin\cmake.exe'
 $ninja = Join-Path $sdk 'build-tools\cmake\bin\ninja.exe'

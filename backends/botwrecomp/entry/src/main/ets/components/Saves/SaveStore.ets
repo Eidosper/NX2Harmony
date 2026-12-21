@@ -164,6 +164,57 @@ export class SaveStore {
     this.replaceRootWith(b.path, SaveStore.files(b.path));
   }
 
+  // ---- Single-slot tools (存档修改筹备): copy / delete / export one slot, always after an automatic backup. External
+  // editors (e.g. Marc Robledo's BOTW Save Editor, Jpe230 BOTW-Save-Editor-GUI) work on a slot's game_data.sav; this
+  // export keeps the "<slot>/game_data.sav" layout so it can be edited and imported back as a zip. No in-app byte
+  // editing is done here: the save's checksum/version fields stay untouched unless an external tool writes them.
+  slotDir(index: number): string | undefined {
+    const root = this.root(false);
+    if (root === undefined) return undefined;
+    const dir = root + '/' + index;
+    return fs.accessSync(dir) && fs.accessSync(dir + '/game_data.sav') ? dir : undefined;
+  }
+
+  duplicateSlot(src: number, dst: number): void {
+    if (src === dst) throw new Error('源槽位与目标槽位相同');
+    const root = this.root(false);
+    if (root === undefined) throw new Error('还没有存档');
+    const from = root + '/' + src, to = root + '/' + dst;
+    if (!fs.accessSync(from) || !fs.accessSync(from + '/game_data.sav')) throw new Error('源槽位 ' + src + ' 没有存档');
+    this.backup('before-slot-copy');
+    SaveStore.remove(to);
+    SaveStore.copyTree(from, to);
+  }
+
+  deleteSlot(index: number): void {
+    const root = this.root(false);
+    if (root === undefined) throw new Error('还没有存档');
+    const dir = root + '/' + index;
+    if (!fs.accessSync(dir) || !fs.accessSync(dir + '/game_data.sav')) throw new Error('槽位 ' + index + ' 没有存档');
+    this.backup('before-slot-delete');
+    SaveStore.remove(dir);
+  }
+
+  async exportSlot(context: common.UIAbilityContext, index: number): Promise<string> {
+    const dir = this.slotDir(index);
+    if (dir === undefined) throw new Error('槽位 ' + index + ' 没有存档');
+    const work = this.cacheDir + '/slot-export';
+    SaveStore.remove(work);
+    const stage = work + '/' + GameProfile.saveZip;
+    SaveStore.copyTree(dir, stage + '/' + index);
+    const name = 'BotW slot ' + index + ' ' + stamp(new Date()) + '.zip';
+    const zip = work + '/' + name;
+    await zlib.compressFile(stage, zip, { level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION });
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = [name];
+    const uris = await new picker.DocumentViewPicker(context).save(options);
+    if (uris.length === 0) { SaveStore.remove(work); return ''; }
+    const from = fs.openSync(zip, fs.OpenMode.READ_ONLY);
+    const to = fs.openSync(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try { SaveStore.copyStream(from.fd, to.fd); } finally { fs.closeSync(from); fs.closeSync(to); SaveStore.remove(work); }
+    return name;
+  }
+
   private static copyStream(fromFd: number, toFd: number): void {
     const buf = new ArrayBuffer(1024 * 1024);
     for (;;) {

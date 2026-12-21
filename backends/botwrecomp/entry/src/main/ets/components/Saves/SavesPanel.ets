@@ -16,6 +16,8 @@ export struct SavesPanel {
   @State busy: boolean = false;
   @State message: string = '';
   @State failed: boolean = false;
+  @State selectedSlot: number = -1;
+  @State targetPick: boolean = false;
   @Prop cheatsOn: boolean = false;
   onChanged: () => void = () => {};
 
@@ -31,10 +33,65 @@ export struct SavesPanel {
       const s = this.store();
       this.slots = s.currentSlots();
       this.backups = s.backups();
+      if (this.selectedSlot >= 0 && !this.slots.some((x: SaveSlot) => x.index === this.selectedSlot)) {
+        this.selectedSlot = -1;
+        this.targetPick = false;
+      }
     } catch (e) {
       this.say('读取存档失败：' + String(e), true);
     }
     this.onChanged();
+  }
+
+  private async exportSelectedSlot(): Promise<void> {
+    if (this.selectedSlot < 0 || this.busy) return;
+    this.busy = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const name = await this.store().exportSlot(context, this.selectedSlot);
+      this.say(name.length > 0 ? '已导出槽位 ' + this.selectedSlot + '：' + name : '已取消', false);
+    } catch (e) {
+      this.say('导出单槽失败：' + ((e as Error).message ?? String(e)), true);
+    }
+    this.busy = false;
+  }
+
+  private duplicateSelectedTo(dst: number): void {
+    if (this.selectedSlot < 0 || this.busy) return;
+    if (botw.isStarted()) { this.say('游戏正在运行，重新打开应用后再操作', true); return; }
+    try {
+      this.store().duplicateSlot(this.selectedSlot, dst);
+      this.say('已把槽位 ' + this.selectedSlot + ' 复制到槽位 ' + dst + '（操作前的存档已自动备份）', false);
+      this.selectedSlot = dst;
+      this.targetPick = false;
+    } catch (e) {
+      this.say('复制失败：' + ((e as Error).message ?? String(e)), true);
+    }
+    this.refresh();
+  }
+
+  private confirmDeleteSelected(): void {
+    if (this.selectedSlot < 0 || this.busy) return;
+    const index = this.selectedSlot;
+    this.getUIContext().showAlertDialog({
+      title: '删除槽位 ' + index + '？',
+      message: '该槽位的 game_data.sav、caption 等文件会被删除。当前全部存档会先自动备份，可在下方备份列表恢复。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '删除', action: () => { this.deleteSelected(index); } }
+    });
+  }
+
+  private deleteSelected(index: number): void {
+    if (botw.isStarted()) { this.say('游戏正在运行，重新打开应用后再操作', true); return; }
+    try {
+      this.store().deleteSlot(index);
+      this.say('已删除槽位 ' + index + '（删除前已自动备份）', false);
+      this.selectedSlot = -1;
+      this.targetPick = false;
+    } catch (e) {
+      this.say('删除失败：' + ((e as Error).message ?? String(e)), true);
+    }
+    this.refresh();
   }
 
   private say(text: string, failed: boolean): void {
@@ -102,7 +159,8 @@ export struct SavesPanel {
     .margin({ right: 8, bottom: 8 })
     .borderRadius({ topLeft: 14, bottomRight: 14, topRight: 6, bottomLeft: 6 })
     .backgroundColor(Ui.card2)
-    .border({ width: 1, color: Ui.line })
+    .border({ width: this.selectedSlot === s.index ? 2 : 1, color: this.selectedSlot === s.index ? GameProfile.accent : Ui.line })
+    .onClick(() => { this.selectedSlot = s.index; this.targetPick = false; })
   }
 
   @Builder
@@ -146,23 +204,44 @@ export struct SavesPanel {
       Text('导出为 zip，存到你选的位置；导入可以用本应用导出的 zip，也可以用存档管理工具导出的整套存档（含 ' +
         GameProfile.saveExample + '）。')
         .fontSize(11).fontColor(Ui.text3)
-      if (this.cheatsOn) {
-        Row() {
-          Image(badge('sparkle')).width(26).height(26).margin({ right: 10 })
-          Column() {
-            Text('存档修改').fontSize(14).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
-            Text('阶段三接入：槽位备份 / 复制 / 替换等存档修改工具').fontSize(11).fontColor(Ui.text3).margin({ top: 2 })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Text('阶段三').fontSize(10).fontWeight(FontWeight.Bold).fontColor('#0B1118')
-            .backgroundColor(GameProfile.accent2).borderRadius(6).padding({ left: 6, right: 6, top: 2, bottom: 2 })
+      if (this.slots.length > 0) {
+        Text('点选一个槽位可使用单槽工具：导出给外部编辑器、复制到其他槽位或删除；复制/删除前会自动备份全部存档。')
+          .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 6, bottom: 6 })
+      }
+      if (this.selectedSlot >= 0) {
+        Column() {
+          Row() {
+            Text('槽位 ' + this.selectedSlot + ' 工具').fontSize(13).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
+            Blank()
+            Text('操作前自动备份').fontSize(10).fontColor(Ui.ok)
+          }.width('100%')
+          Row({ space: 8 }) {
+            GameButton({ label: '导出此槽', badgeName: 'export', active: !this.busy, onTap: () => { this.exportSelectedSlot(); } })
+            GameButton({ label: '复制到…', active: !this.busy, onTap: () => { this.targetPick = !this.targetPick; } })
+            GameButton({ label: '删除此槽', active: !this.busy, onTap: () => { this.confirmDeleteSelected(); } })
+          }.margin({ top: 6 })
+          if (this.targetPick) {
+            Text('选择目标槽位（同名槽位会被覆盖，操作前会先备份）：').fontSize(11).fontColor(Ui.text3).margin({ top: 6 })
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach([0, 1, 2, 3, 4, 5, 6, 7], (dst: number) => {
+                if (dst !== this.selectedSlot) {
+                  GameButton({ label: '→ 槽位 ' + dst, onTap: () => { this.duplicateSelectedTo(dst); } })
+                    .margin({ right: 6, bottom: 6 })
+                }
+              }, (dst: number) => String(dst))
+            }.width('100%').margin({ top: 4 })
+          }
+          Text('外部编辑：把导出的单槽 zip 解压，用支持 Switch 版 BOTW 的编辑器（如 Marc Robledo Save Editor、BOTW-Save-Editor-GUI）修改其中的 ' +
+            this.selectedSlot + '/game_data.sav，再把包含该槽位文件夹的 zip 用上方“导入存档”写回。多人共用或来源不明的修改文件可能损坏存档；1.9.0 对第三方编辑器的兼容性需自行验证，修改前请保留备份。')
+            .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 4 })
         }
         .width('100%')
-        .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-        .margin({ top: 8, bottom: 4 })
+        .alignItems(HorizontalAlign.Start)
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        .margin({ top: 6, bottom: 4 })
         .borderRadius({ topLeft: 14, bottomRight: 14, topRight: 6, bottomLeft: 6 })
-        .backgroundColor(alpha(GameProfile.accent, 0.12))
-        .border({ width: 1, color: alpha(GameProfile.accent, 0.55) })
-        .onClick(() => { this.say('存档修改功能将在阶段三接入', false); })
+        .backgroundColor(alpha(GameProfile.accent, 0.10))
+        .border({ width: 1, color: alpha(GameProfile.accent, 0.45) })
       }
       if (this.message.length > 0) {
         Text(this.message).fontSize(12).fontWeight(FontWeight.Bold).fontColor(this.failed ? Ui.bad : Ui.ok).margin({ top: 6 })

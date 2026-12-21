@@ -32,6 +32,7 @@
 #include <unwind.h>
 
 #include "../input_bind.h"
+#include "../ohos_soc.h"
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
@@ -99,9 +100,15 @@ void android_log_file(bool on) {
 void plat_game_running(bool on) { (void)on; }
 void plat_multicast_lock(bool on) { (void)on; }
 void plat_wifi_lock(bool on) { (void)on; }
-void plat_thread_unpin(void) { /* no pinning on OHOS yet: nothing to undo */ }
-void plat_render_thread_pin(void) { /* later: pin the presenting thread to the fast cores (see D3-PORT R-perf) */ }
-float plat_max_refresh_hz(void) { return 0; }  // (unknown; stage 2 reads the ArkTS display rates)
+void plat_thread_unpin(void) { ohos_affinity_reset_current(); }
+void plat_render_thread_pin(void) { ohos_affinity_on_render_thread(); }
+float plat_max_refresh_hz(void) {
+    // Set by the ArkTS shell from display.getDefaultDisplaySync().supportedRefreshRates (screenMaxRefreshHz in
+    // common/Device.ets -> botw.setDisplayMaxHz): 120 on a 120 Hz panel. framepace_120_ok() needs >= 110.
+    const char *e = getenv("BOTWRECOMP_DISPLAY_MAX_HZ");
+    float hz = e && *e ? (float)atof(e) : 0;
+    return hz > 0 ? hz : 0;
+}
 
 static void log_line(const char *line) {
     OH_LOG_Print(LOG_APP, LOG_INFO, OH_LOG_DOMAIN, OH_LOG_TAG, "%{public}s", line);
@@ -616,6 +623,29 @@ void plat_device_stats(PlatDeviceStats *out) {
     out->thermal = -1;
     out->headroom = -1;
     out->plugged = -1;
+    // The performance overlay's memory row (perf_overlay.mm): this process's RSS and the system's MemAvailable.
+    // Keep this cheap and fail-soft; battery/thermal hooks on OHOS are not wired yet and stay "--".
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        unsigned long size = 0, resident = 0;
+        if (fscanf(f, "%lu %lu", &size, &resident) == 2) {
+            long pg = sysconf(_SC_PAGESIZE);
+            if (pg > 0) out->rss_mb = (uint32_t)((resident * (unsigned long)pg) / (1024 * 1024));
+        }
+        fclose(f);
+    }
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        unsigned long kb = 0;
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "MemAvailable: %lu kB", &kb) == 1) {
+                out->avail_mb = (uint32_t)(kb / 1024);
+                break;
+            }
+        }
+        fclose(f);
+    }
 }
 
 void plat_frame_work(uint64_t work_ns, uint64_t target_ns) { (void)work_ns; (void)target_ns; }

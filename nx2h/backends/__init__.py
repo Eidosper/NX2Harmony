@@ -1,11 +1,12 @@
 """Game backends: one per adapted (game, version) of games.tsv. A backend turns the player's files into a signed HAP on
 the phone with the game data next to it. Stage A wraps the pipelines the two HarmonyOS ports already have."""
 
-BACKENDS = {"totk_v143": "nx2h.backends.totk_v143", "za_202": "nx2h.backends.za_202",
-            "oot_v131072": "nx2h.backends.oot_v131072", "botw_v1114112": "nx2h.backends.botw_v1114112",
-            "botwrecomp": "nx2h.backends.botwrecomp"}
+BACKENDS = {"totk_v143": "nx2h.backends.totk_v143", "totkrecomp": "nx2h.backends.totkrecomp",
+            "za_202": "nx2h.backends.za_202", "oot_v131072": "nx2h.backends.oot_v131072",
+            "botw_v1114112": "nx2h.backends.botw_v1114112", "botwrecomp": "nx2h.backends.botwrecomp"}
 # what doctor.py checks to know a backend's project is there, and where to get it
 MARKERS = {"totk_v143": ("native-harmonyos/prepare_v143.py", "NativeGames-harmonyos"),
+           "totkrecomp": ("native-harmonyos/build_hap.ps1", "totkrecomp"),
            "za_202": ("native-harmonyos/za/rewrite_za.py", "LZA"),
            "oot_v131072": ("native-harmonyos/oot/rewrite_oot.py", "OOT"),   # as the OOT backend's docs/DESIGN-OOT.md names it
            "botw_v1114112": ("native-harmonyos/prepare_botw.py", "BOTW"),
@@ -17,6 +18,8 @@ def load(name: str):
     PyInstaller finds every backend (an importlib string is invisible to it: the packed app lacked oot_v131072)."""
     if name == "totk_v143":
         from . import totk_v143 as m
+    elif name == "totkrecomp":
+        from . import totkrecomp as m
     elif name == "za_202":
         from . import za_202 as m
     elif name == "oot_v131072":

@@ -33,6 +33,15 @@
 #include "panvk_cs_hangs.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "../../ohos_hdr.h"
+#include "../../ohos_fg.h"
+#include "../../ohos_xeg_upscale.h"
+#include "../../ohos_lut.h"
+#include "../../ohos_rt.h"
+#include "../../ohos_rt_render.h"
+#define RT_CAP_BUF_BINDING 30
+#define RT_CAP_PARAM_BINDING 31
+static VkSpan g_rt_cap_ubo;
 #include "gp_attachments.h"
 #if defined(__ANDROID__) || defined(__OHOS__)
 #include "bc_astc_policy.h"
@@ -1841,6 +1850,33 @@ static bool jobs_all_idle(void) {
     return idle;
 }
 
+// OHOS Maleoon: vkGetPipelineCacheData must not run while the driver is building pipelines - a snapshot taken then
+// came back without the ones being built (the file shrank and the next start compiled all the heavy ones again).
+// Every driver pipeline creation goes through these wrappers; device.c's autosave checks vk_pcache_quiescent().
+static _Atomic int pcache_creating;
+static _Atomic uint64_t pcache_last_create_ms;
+static VkResult pcache_create_graphics(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                                       const VkAllocationCallbacks *a, VkPipeline *p) {
+    atomic_fetch_add_explicit(&pcache_creating, 1, memory_order_acq_rel);
+    VkResult r = vkCreateGraphicsPipelines(dev, cache, n, ci, a, p);
+    atomic_fetch_sub_explicit(&pcache_creating, 1, memory_order_acq_rel);
+    atomic_store_explicit(&pcache_last_create_ms, SDL_GetTicks(), memory_order_relaxed);
+    return r;
+}
+static VkResult pcache_create_compute(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                      const VkAllocationCallbacks *a, VkPipeline *p) {
+    atomic_fetch_add_explicit(&pcache_creating, 1, memory_order_acq_rel);
+    VkResult r = vkCreateComputePipelines(dev, cache, n, ci, a, p);
+    atomic_fetch_sub_explicit(&pcache_creating, 1, memory_order_acq_rel);
+    atomic_store_explicit(&pcache_last_create_ms, SDL_GetTicks(), memory_order_relaxed);
+    return r;
+}
+bool vk_pcache_quiescent(void) {
+    if (atomic_load_explicit(&pcache_creating, memory_order_acquire) != 0) return false;
+    uint64_t last = atomic_load_explicit(&pcache_last_create_ms, memory_order_relaxed);
+    return last == 0 || SDL_GetTicks() - last > 3000;
+}
+
 static _Atomic uint64_t stat_meta_hits, stat_meta_misses;
 #if defined(__ANDROID__) || defined(__OHOS__)
 static VkWarmInlineBudget warm_budget = {.frame = ~0ull};
@@ -2809,14 +2845,30 @@ static void vk_end_pass_at(int line);
 static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
+static TexBackend *pass_fg_depth;  // OHOS frame generation: scene G-buffer depth target of the open pass
+static TexBackend *pass_rt_depth, *pass_rt_normal;  // OHOS ray tracing (RT-P1/P2a): scene G-buffer targets, if captured
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
     gp_current = NULL;
-    vk_end_rendering(vk_cmd());
+    VkCommandBuffer pass_cb = vk_cmd();
+    vk_end_rendering(pass_cb);
     in_pass = false;
+    if (pass_fg_depth) {
+        TexBackend *fd = pass_fg_depth;
+        pass_fg_depth = NULL;
+        if (fd->image)
+            ohos_fg_scene_depth((void *)pass_cb, (void *)fd->image, (int)fd->format, fd->width, fd->height, fd->samples);
+    }
+    if (pass_rt_depth || pass_rt_normal) {  // RT-P1/P2a: copy G-buffer depth/normal, build BLAS/TLAS, run XEG RTAO
+        TexBackend *rd = pass_rt_depth, *rn = pass_rt_normal;
+        pass_rt_depth = pass_rt_normal = NULL;
+        if (rd && rn && rd->image && rn->image)
+            ohos_rt_render_scene_end((void *)pass_cb, (void *)rd->image, (int)rd->format, rd->width, rd->height, rd->samples,
+                                     (void *)rn->image, (int)rn->format, rn->width, rn->height);
+    }
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
     }
@@ -2908,8 +2960,21 @@ static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
     vk_end_pass();
+    pass_fg_depth = NULL;
+    pass_rt_depth = pass_rt_normal = NULL;
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
+        pass_fg_depth = st.rt.depth->backend;  // OHOS frame generation: the scene G-buffer's depth (copied at pass end)
+        // RT-P2a: only the main scene G-buffer (full-res D32_SFLOAT depth + R8G8B8A8_UNORM normal).  BOTW also renders
+        // a half-res secondary RS_SCENE pass (X8_D24_UNORM depth + B10G11R11_UFLOAT normal); that one is not the
+        // image the upscaler composites, and XEG VisibleMask does not support its normal format.
+        TexBackend *rt_d = st.rt.depth->backend;
+        TexBackend *rt_n = st.rt.color[3] && st.rt.color[3]->backend ? st.rt.color[3]->backend : NULL;
+        if (rt_d && rt_n && rt_d->format == VK_FORMAT_D32_SFLOAT && rt_n->format == VK_FORMAT_R8G8B8A8_UNORM &&
+            ohos_rt_render_scene_begin()) {  // OHOS ray tracing: capture draws of this G-buffer pass
+            pass_rt_depth = rt_d;
+            pass_rt_normal = rt_n;
+        }
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") != NULL;
@@ -3458,7 +3523,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
         pi.pNext = rinfo.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
+    if (pcache_create_graphics(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
     if (!p) return VK_NULL_HANDLE;
     clear_tab[slot].key = key;
     clear_tab[slot].pipe = p;
@@ -3550,7 +3615,8 @@ static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set,
             (ubo && b->binding < 17) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             plan->regular[plan->nregular++] = (uint8_t)i;
         else if (ubo &&
-                 (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX))
+                 (b->binding == 18 || b->binding == 19 || b->binding == GMAP_BUFFER_INDEX || b->binding == CBPATCH_BUFFER_INDEX ||
+                  b->binding == RT_CAP_PARAM_BINDING))
             plan->deferred[plan->ndeferred++] = (uint8_t)i;
     }
 }
@@ -4877,7 +4943,7 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
 #endif
     long long mg0 = vk_mnow();
     VkPipeline pipe = VK_NULL_HANDLE;
-    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pipe);
+    VkResult r = pcache_create_graphics(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pipe);
     if (cache_only && r != VK_SUCCESS) {
         if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
         return false;
@@ -8544,6 +8610,9 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
             DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
         } else {
             if (b->binding == GMISS_BUFFER_INDEX) val[n].b = gmiss_info();
+            else if (b->binding == RT_CAP_BUF_BINDING &&
+                     ohos_rt_render_cap_buffer_info(&val[n].b.buffer, (uint64_t *)&val[n].b.offset, (uint64_t *)&val[n].b.range))
+                ;  // RT-P1 capture vertex SSBO
             else val[n].b = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
             DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
         }
@@ -8552,7 +8621,9 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
     for (int i = 0; i < plan->ndeferred; i++) {
         const VkBindingInfo *b = &p->binds[plan->deferred[i]];
         DS_MIX(b->binding | (uint64_t)b->type << 32);
-        if (b->binding == CBPATCH_BUFFER_INDEX) {
+        if (b->binding == RT_CAP_PARAM_BINDING) {
+            val[n].b = ubo_span(g_rt_cap_ubo, sizeof(OhosRtCapParam));
+        } else if (b->binding == CBPATCH_BUFFER_INDEX) {
             uint64_t cbp_seq = vk_pending_seq();
             uint32_t cbp_active = 0;
             VkSpan cbp_sp;
@@ -8683,7 +8754,10 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
 #if defined(__ANDROID__) || defined(__OHOS__)
-            if (b->binding == GMISS_BUFFER_INDEX) bi[n] = gmiss_info();
+            if (b->binding == RT_CAP_BUF_BINDING &&
+                ohos_rt_render_cap_buffer_info(&bi[n].buffer, (uint64_t *)&bi[n].offset, (uint64_t *)&bi[n].range))
+                ;
+            else if (b->binding == GMISS_BUFFER_INDEX) bi[n] = gmiss_info();
             else
 #endif
             bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
@@ -8715,10 +8789,13 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         VkBindingInfo *b = &p->binds[i];
 #endif
         if (b->set != set || !is_ubo(b->type) ||
-            (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX && b->binding != CBPATCH_BUFFER_INDEX)) continue;
+            (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX && b->binding != CBPATCH_BUFFER_INDEX &&
+             b->binding != RT_CAP_PARAM_BINDING)) continue;
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
-        if (b->binding == CBPATCH_BUFFER_INDEX) {  // the rows cbwin_bind took for this stage (its cbuf_info calls: above)
+        if (b->binding == RT_CAP_PARAM_BINDING) {
+            bi[n] = ubo_span(g_rt_cap_ubo, sizeof(OhosRtCapParam));
+        } else if (b->binding == CBPATCH_BUFFER_INDEX) {  // the rows cbwin_bind took for this stage (its cbuf_info calls: above)
             uint64_t cbp_seq = vk_pending_seq();
             uint32_t cbp_active = 0;
             VkSpan cbp_sp;
@@ -8911,7 +8988,7 @@ static void build_compute(void *arg) {
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (hang_h) vk_wd_job_note(t_wd_slot, hang_h);  // (a compile that doesn't come back: vk_job_stuck)
 #endif
-    VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
+    VkResult r = pcache_create_compute(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (hang_h) vk_wd_job_note(t_wd_slot, 0);
 #endif
@@ -9830,8 +9907,20 @@ static void draw_(CmdRec *r, bool indexed) {
         extern void widescreen_backdrop_seen(uint64_t hash);
         if (last_hash) widescreen_backdrop_seen(last_hash);
         extern void widescreen_scene_ubo(const float *u, uint64_t size);  // (the camera's view-projection)
-        if (st.ubuf[0][5].addr) widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
+        if (st.ubuf[0][5].addr) {
+            widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
+            ohos_fg_capture_vp((const float *)(uintptr_t)st.ubuf[0][5].addr, (unsigned long long)st.ubuf[0][5].size);
+        }
     }
+    // RT-P1: the camera VP must be refreshed every draw (camera UBO changes per frame), unlike the backdrop hash above.
+    if (st.ubuf[0][5].addr && ohos_rt_render_capture_active())
+        ohos_rt_render_capture_vp((const float *)(uintptr_t)st.ubuf[0][5].addr, (uint32_t)st.ubuf[0][5].size,
+                                  vkey.flip_y ? 1 : 0, vkey.flip_x ? 1 : 0, vkey.depth_minus_one ? 1 : 0);
+    // RT-P2b: the sun shadow cascade passes draw depth-only into RS_SHADOW; their scene UBO holds the light VP,
+    // from whose row 2 the runtime derives the sun's travel direction for XEG RT Shadow.
+    if (st.ubuf[0][5].addr && st.rt.ncolor == 0 && st.rt.depth &&
+        vk_texture_scale_group(st.rt.depth) != RS_SCENE)
+        ohos_rt_render_capture_shadow_vp((const float *)(uintptr_t)st.ubuf[0][5].addr, (uint32_t)st.ubuf[0][5].size);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     {   // LARECOMP_LOG_RT=<w>x<h>[:<fmt hex>][+<w>x<h>[:<fmt>]...][,<max>[,<from frame>]]: draws into one color target of
         // those guest sizes (and formats), described as in a debug frame, with the frame number (the pause menu's
@@ -10009,6 +10098,58 @@ static void draw_(CmdRec *r, bool indexed) {
                 st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0);
     }
     if (!native && mode != 6 && mode != 7 && mode != 9) { stat_skipped++; return; }
+    // ---- RT-P1 (OHOS): capture variant of this vertex shader. Only in the scene G-buffer pass, RT effective, plain
+    // triangle lists (mode 4), non-instanced, no alpha-test and no primitive restart. If the capture program is still
+    // compiling the draw renders normally with the base program (no capture this frame); once ready it is used instead
+    // (identical outputs plus the SSBO write of camera-relative world positions).
+    bool rt_cap_draw = false;
+    if (ohos_rt_render_capture_wanted() && mode == 4 && native && !st.prim_restart) {
+        uint32_t rtc_count = (uint32_t)r->x[2];
+        bool rtc_indexed = indexed;
+        int rtc_itype = 0;
+        const void *rtc_idx = NULL;
+        uint32_t rtc_vbase = 0, rtc_vcount = 0, rtc_inst = 1;
+        if (rtc_indexed) {
+            rtc_itype = (int)r->x[1];
+            uint64_t rtc_iaddr = r->x[3];
+            rtc_vbase = (uint32_t)(int32_t)r->x[4];
+            rtc_inst = (uint32_t)r->x[6] ? (uint32_t)r->x[6] : 1;
+            if ((rtc_itype == 1 || rtc_itype == 2) && rtc_iaddr) rtc_idx = (const void *)(uintptr_t)rtc_iaddr;
+            else rtc_itype = 0;
+        } else {
+            rtc_vbase = (uint32_t)r->x[1];
+            rtc_inst = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 1;
+            rtc_vcount = rtc_count;
+        }
+        if (rtc_count >= 3 && rtc_inst == 1 && pr->fi && !pr->fi->uses_discard &&
+            (!rtc_indexed || (rtc_idx && rtc_itype))) {
+            ShaderKey rtk = vkey, rtf = fkey;
+            rtk.perf |= MW_PERF_RT_CAPTURE;
+            Prog *rtpr = get_program(st.program, &rtk, &rtf, false);
+            if (rtpr && atomic_load(&rtpr->state) == 1 && (!rtpr->fi || !rtpr->fi->uses_discard)) {
+                OhosRtCapParam rtp;
+                uint64_t rk = (uint64_t)st.program->stages[0].code_addr * 0x9E3779B97F4A7C15ull;
+                rk ^= (uint64_t)st.program->stages[1].code_addr;
+                rk ^= (uint64_t)rtc_count * 0x100000001B3ull ^ ((uint64_t)rtc_vbase << 17) ^ ((uint64_t)rtc_itype << 53);
+                rk ^= (uint64_t)(uintptr_t)rtc_idx >> 2;
+                for (int si_ = 0; si_ < 8 && si_ < st.nstream; si_++)
+                    rk ^= (st.vbuf[si_].addr ^ ((uint64_t)si_ * 0x9E3779B1u)) * (0x100000001B3ull + (uint64_t)si_ * 2);
+                if (ohos_rt_render_draw_begin(rk, rtc_indexed, rtc_itype, rtc_idx, rtc_count, rtc_vbase,
+                                              rtc_indexed ? 0 : rtc_vcount, &rtp)) {
+                    g_rt_cap_ubo = vk_transient_copy(&rtp, sizeof rtp, 256);
+                    pr = rtpr;
+                    vkey = rtk;
+                    fkey = rtf;
+                    rt_cap_draw = true;
+                }
+            } else if (rtpr && atomic_load(&rtpr->state) == 2) {
+                static int rt_cap_fail_logged;
+                if (rt_cap_fail_logged++ < 3)
+                    LOG("[rt] capture shader variant failed (vs %llx)\n", (unsigned long long)st.program->stages[0].code_addr);
+            }
+        }
+    }
+    if (!rt_cap_draw) { g_rt_cap_ubo = (VkSpan){0}; ohos_rt_render_draw_abort(); }
     VkBool32 pre = st.prim_restart && native && (mode == 3 || mode == 5);
     uint8_t pre_key = !g_vk.eds2 && pre;  // (no extended dynamic state 2: in the pipeline, PipeKey.prim_restart)
 
@@ -11051,7 +11192,7 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &present_set_layout));
-        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT, 0, 32};
+        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                          .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_layout));
@@ -11087,7 +11228,7 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         pi.pNext = ri.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
+    if (pcache_create_graphics(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
         LOG("[vk] present pipeline failed\n");
         return VK_NULL_HANDLE;
     }
@@ -11160,7 +11301,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
         pi.pNext = ri.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
+    if (pcache_create_graphics(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
         LOG("[vk] post pipeline failed\n");
         return VK_NULL_HANDLE;
     }
@@ -11170,7 +11311,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 8 };  // (7: the Color pass)
+enum { POST_IMAGES = 10 };  // (7: the Color pass; 8 reserved for RT mask; 9: RT AO composite) (OHOS RT-P2a)
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -11185,11 +11326,18 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
         // of zeros - black dashes in the grass, about one a frame on the Adreno 830; uncompressed with a mutable
         // format, as SGSR's single pass and an RGBA8 intermediate showed none either)
         bool plain = i == 5 && f == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &fp);
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        // OHOS: XEngine spatial upscale may write its output image through storage; add the usage when the format
+        // supports it (other post passes ignore the extra bit).
+        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
                                 .flags = plain ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                                 .format = f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                                .usage = usage};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
@@ -11265,6 +11413,133 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     vk_end_rendering(cb);
 }
 
+// OHOS Video > 3D LUT: files/lut.cube uploaded as a 4x4-byte (RGBA8) 3D texture. Linear filtering is mandatory for
+// RGBA8, unlike R32G32B32A32_SFLOAT, and 8-bit per channel matches how most .cube files are authored.
+static TexBackend g_lut_tex;
+static bool g_lut_valid;
+static uint32_t g_lut_n;
+static float g_lut_dmin, g_lut_dmax;
+static long g_lut_src_size;
+static long long g_lut_src_mtime;
+static bool g_lut_missing_logged;
+
+static void lut_drop(void) {
+    if (g_lut_tex.image) {
+        vk_views_forget(&g_lut_tex);
+        vk_defer_image(g_lut_tex.image, g_lut_tex.mem);
+    }
+    memset(&g_lut_tex, 0, sizeof g_lut_tex);
+    g_lut_valid = false;
+    g_lut_n = 0;
+}
+
+static bool lut_ensure(VkCommandBuffer cb) {
+    if (!g_settings.lut_enabled) return false;
+    struct stat st;
+    if (stat("lut.cube", &st) != 0) {
+        if (!g_lut_missing_logged) {
+            LOG("[lut] enabled but lut.cube not found (import a .cube file in Settings > 画面 > 3D LUT)\n");
+            g_lut_missing_logged = true;
+        }
+        return false;
+    }
+    if (g_lut_valid && st.st_size == g_lut_src_size && (long long)st.st_mtime == g_lut_src_mtime) return true;
+    OhosLutData d;
+    if (!ohos_lut_load_cube("lut.cube", &d)) return false;
+    lut_drop();
+    uint32_t n = d.size;
+    size_t texels = (size_t)n * n * n;
+    uint8_t *bytes = (uint8_t *)malloc(texels * 4);
+    if (!bytes) { ohos_lut_free(&d); return false; }
+    for (size_t i = 0; i < texels; i++) {
+        for (int k = 0; k < 3; k++) {
+            float v = d.rgba[i * 4 + k];
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            bytes[i * 4 + k] = (uint8_t)(v * 255.0f + 0.5f);
+        }
+        bytes[i * 4 + 3] = 255;
+    }
+    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D,
+                            .format = fmt, .extent = {n, n, n}, .mipLevels = 1, .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkImage img = VK_NULL_HANDLE;
+    VmaAllocation mem = VK_NULL_HANDLE;
+    VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL);
+    if (r != VK_SUCCESS) {
+        LOG("[lut] vmaCreateImage 3D failed r=%d\n", (int)r);
+        free(bytes); ohos_lut_free(&d); return false;
+    }
+    memset(&g_lut_tex, 0, sizeof g_lut_tex);
+    g_lut_tex.image = img; g_lut_tex.mem = mem; g_lut_tex.format = fmt;
+    g_lut_tex.width = g_lut_tex.height = g_lut_tex.depth = n;
+    g_lut_tex.layers = 1; g_lut_tex.levels = 1; g_lut_tex.samples = 1;
+    g_lut_tex.aspect = VK_IMAGE_ASPECT_COLOR_BIT; g_lut_tex.base_type = VK_IMAGE_VIEW_TYPE_3D;
+    vk_image_init_layout(cb, img, g_lut_tex.aspect);
+    VkSpan sp = vk_transient_copy(bytes, (uint64_t)texels * 4, 16);
+    VkBufferImageCopy bc = {.bufferOffset = sp.off,
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .imageExtent = {n, n, n}};
+    vkCmdCopyBufferToImage(cb, sp.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc);
+    g_lut_n = n;
+    g_lut_dmin = d.domain_min[0];
+    g_lut_dmax = d.domain_max[0];
+    g_lut_src_size = st.st_size;
+    g_lut_src_mtime = (long long)st.st_mtime;
+    g_lut_valid = true;
+    g_lut_missing_logged = false;
+    LOG("[lut] uploaded 3D texture %ux%ux%u (RGBA8, %.0f..%.0f)\n", n, n, n, g_lut_dmin, g_lut_dmax);
+    free(bytes);
+    ohos_lut_free(&d);
+    return true;
+}
+
+static VkImageView lut_view(void) {
+    static const VkComponentMapping id = {0};
+    return vk_image_view(&g_lut_tex, VK_IMAGE_VIEW_TYPE_3D, g_lut_tex.format, 0, 1, 0, 1, id,
+                         VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
+static void post_pass_lut(VkCommandBuffer cb, const char *fs, VkImageView src, VkImageView lut_view,
+                          TexBackend *dst, const float pc[8]) {
+    VkPipeline pipe = post_pipeline(fs, dst->format);
+    if (!pipe) return;
+    vk_full_barrier(cb);
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
+                          .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
+    VkDescriptorSet ds = vk_alloc_set(post_set_layout);
+    VkDescriptorImageInfo ii[2] = {
+        {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(true), lut_view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet w[2];
+    for (int i = 0; i < 2; i++) {
+        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+                                      .dstBinding = (uint32_t)i, .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                      .pImageInfo = &ii[i]};
+    }
+    vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {0, 0, (float)dst->width, (float)dst->height, 0, 1};
+    VkRect2D sc = {{0, 0}, {dst->width, dst->height}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vk_end_rendering(cb);
+}
+
 // The Scaling filter this frame: the setting's (Settings > Video), or bilinear in turns with LARECOMP_AB=<frames>:sfilter
 // (an A/B of the filter's cost in one run: post_process and vk_present_draw ask in the same frame).
 static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BILINEAR : g_settings.scale_filter; }
@@ -11297,12 +11572,13 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
                (pmode == 98 || g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1);
     if (fsr) *iw_out = ow, *ih_out = oh;  // (Video > Color after it keeps that size)
     bool color = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
-    if (!smaa && !fxaa && !fsr && !color) return v;
+    if (!smaa && !fxaa && !fsr && !color && !g_settings.lut_enabled) return v;
     gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? " color" : "",
             b->width, b->height, ow, oh);
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     vk_frame_suspend();
+    bool lut_on = g_settings.lut_enabled && lut_ensure(cb);
     if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
         float w = (float)b->width, h = (float)b->height;
         float m[8] = {1.0f / w, 1.0f / h, w, h};
@@ -11337,18 +11613,28 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
         post_pass(cb, "easu.frag", ei, 1, e, pe, false);
-        float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
+        float pr[8] = {exp2f(-fmaxf(0.0f, g_settings.sharpness)), 0, 0, 0, (float)ow, (float)oh};  // (Video > Sharpness; default 0.2 stops)
         VkImageView ri_[3] = {post_view(e)};
         post_pass(cb, "rcas.frag", ri_, 1, r, pr, false);
         v = post_view(r);
     }
-    if (color) {  // Video > Color: the last pass, at the size of the image it gets (b's, or the upscaled ow x oh)
+    if (color || lut_on) {  // Video > Color / 3D LUT: the last pass, at the size of the image it gets (b's, or the upscaled ow x oh)
         uint32_t cw = fsr ? ow : b->width, ch = fsr ? oh : b->height;
         TexBackend *o = post_image(7, cw, ch, VK_FORMAT_R8G8B8A8_UNORM);
-        float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness};
+        float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness,
+                       0.0f, 0, 0, 0, 0};
         VkImageView ci_[3] = {v};
-        gp_mark(cb, "present: color");
-        post_pass(cb, "color.frag", ci_, 1, o, pc, false);
+        if (lut_on) {
+            pc[3] = 1.0f;
+            pc[4] = (float)g_lut_n;
+            pc[5] = g_lut_dmin;
+            pc[6] = g_lut_dmax;
+            gp_mark(cb, "present: color + lut");
+            post_pass_lut(cb, "color_lut.frag", v, lut_view(), o, pc);
+        } else {
+            gp_mark(cb, "present: color");
+            post_pass(cb, "color.frag", ci_, 1, o, pc, false);
+        }
         v = post_view(o);
     }
     vk_full_barrier(cb);
@@ -11371,13 +11657,18 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
 // (or SGSR 1) bring the scene to its size in the final image, in the scene's own format (10-bit: no banding); the draw
 // then samples that at 1:1 (texture_info). LARECOMP_SCENE_UPSCALE=0: the game's own bilinear composite (A/B).
 static void scene_upscale(Prog *pr, CmdRec *r) {
+    static const char rt_ao_fs[] = "rt_ao_composite.frag";  // stable pointer: post_pipeline caches by fs pointer
     scene_up.t = NULL;
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_SCENE_UPSCALE") ? atoi(getenv("LARECOMP_SCENE_UPSCALE")) : 1;
     int mode = g_settings.upscaler;
+    bool mode_up = mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1 || mode == UPSCALE_HARMONY;
     extern int vk_ab(const char *what);
-    if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    if (AB("sgsr") == 1) mode = UPSCALE_SGSR1, mode_up = true;
+    VkImageView rt_ao = (VkImageView)ohos_rt_render_ao_mask_view();  // RT-P2a: R8G8 mask of this frame, or NULL
+    if (!rt_ao && (!on || !mode_up)) return;  // RT off: unchanged behaviour
+    if (!on && !rt_ao) return;
+    if (!mode_up && !rt_ao) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11393,7 +11684,9 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         if (!t || t->target != 1 || vk_texture_scale_group(t) != RS_SCENE || t->width * 2 < vp[2] || t->height * 2 < vp[3]) continue;
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
+        bool same = ow <= b->width + 1 && oh <= b->height + 1;
+        if (same && !rt_ao) return;  // (at its size in the final image already)
+        if (!same && !mode_up) continue;  // RT AO only: cannot upscale without an upscaler configured
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
@@ -11402,9 +11695,30 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
         VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
-        TexBackend *o = post_image(6, ow, oh, b->format);
-        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
-        if (mode == UPSCALE_SGSR1) {
+        TexBackend *o;
+        if (same) {
+            // RT-P2a: 1:1 scene (no upscaler): composite AO straight from the scene into a post copy.
+            o = post_image(6, b->width, b->height, b->format);
+            VkImageView ci[3] = {in[0], rt_ao};
+            float pc[8] = {1.0f / iw, 1.0f / ih, ohos_rt_render_ao_strength(), ohos_rt_render_shadow_strength(), 0, 0, 0, 0};
+            gp_mark(cb, "scene rtao composite %ux%u", b->width, b->height);
+            post_pass(cb, rt_ao_fs, ci, 2, o, pc, false);
+        } else {
+        o = post_image(6, ow, oh, b->format);
+        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh,
+                mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_HARMONY ? "harmony(xeg)" : "easu");
+        if (mode == UPSCALE_HARMONY) {
+            // OHOS: XEngine Kit spatial upscale (opt-in Video > Upscaler > HarmonyOS). If libxengine/XEG_spatial_upscale
+            // is unavailable or creation fails, fall back to SGSR1 so the frame is still upscaled.
+            if (!ohos_xeg_spatial_upscale(g_vk.dev, cb, in[0], post_view(o), b->width, b->height, ow, oh,
+                                          (int)b->format, g_settings.sharpness)) {
+                LOG("[post] scene %ux%u -> %ux%u harmony(XEG) unavailable, falling back to sgsr1\n",
+                    b->width, b->height, ow, oh);
+                mode = UPSCALE_SGSR1;
+                float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+                post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
+            }
+        } else if (mode == UPSCALE_SGSR1) {
             float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
             post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
         } else {
@@ -11412,9 +11726,17 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
             float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
             post_pass(cb, "easu.frag", in, 1, e, pe, false);
             gp_mark(cb, "scene upscale: rcas");
-            float pr_[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
+            float pr_[8] = {exp2f(-fmaxf(0.0f, g_settings.sharpness)), 0, 0, 0, (float)ow, (float)oh};
             VkImageView ri[3] = {post_view(e)};
             post_pass(cb, "rcas.frag", ri, 1, o, pr_, false);
+        }
+        if (rt_ao) {  // RT-P2a: multiply the upscaled scene by the RTAO visible mask, then hand that to the UI shaders
+            TexBackend *o2 = post_image(9, ow, oh, b->format);
+            VkImageView ci[3] = {post_view(o), rt_ao};
+            float pc[8] = {1.0f / (float)ow, 1.0f / (float)oh, ohos_rt_render_ao_strength(), ohos_rt_render_shadow_strength(), 0, 0, 0, 0};
+            post_pass(cb, rt_ao_fs, ci, 2, o2, pc, false);
+            o = o2;
+        }
         }
         vk_full_barrier(cb);
         scene_up.t = t;
@@ -11424,10 +11746,12 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         scene_up.sy = (float)oh / (float)t->height;
         static uint32_t lw, lh, low, loh;
         static int lmode = -1;
-        if (b->width != lw || b->height != lh || ow != low || oh != loh || mode != lmode)
-            LOG("[post] scene %ux%u -> %s %ux%u (format %d)\n", b->width, b->height, mode == UPSCALE_SGSR1 ? "sgsr1" : "fsr1",
+        int logmode = rt_ao ? 2 : mode;
+        if (b->width != lw || b->height != lh || ow != low || oh != loh || logmode != lmode)
+            LOG("[post] scene %ux%u -> %s %ux%u (format %d)\n", b->width, b->height,
+                rt_ao ? (same ? "rtao(1:1)" : "rtao+upscale") : mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_HARMONY ? "xeg" : "fsr1",
                 ow, oh, b->format);
-        lw = b->width; lh = b->height; low = ow; loh = oh; lmode = mode;
+        lw = b->width; lh = b->height; low = ow; loh = oh; lmode = logmode;
         return;
     }
 }
@@ -11474,7 +11798,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pv);
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
@@ -11493,8 +11817,18 @@ void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode) {
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
-    float pv[8] = {0, (float)mode, 0, 0, 0, 0, 1, 1};
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    float pv[12] = {0, (float)mode, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0.60f};
+    // Final full-frame pass: HDR10 / HDR Vivid conversion (sRGB/BT.709 -> BT.2020 + PQ) lives here so the game frame,
+    // ImGui menu and performance overlay are all converted together. mode 0 is the identity compose (no rotation).
+    // pv[8..11] carry the live brightness-curve tuning: {curve_on, gamma, highlight_gain, knee}.
+    if (ohos_hdr_should_encode()) {
+        pv[2] = 1.0f;
+        pv[3] = (float)ohos_hdr_white_nits();
+        float tune[4] = {0, 1, 1, 0.60f};
+        ohos_hdr_get_tune(tune);
+        pv[8] = tune[0], pv[9] = tune[1], pv[10] = tune[2], pv[11] = tune[3];
+    }
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, pv);
     ss_forget();
     vkCmdDraw(cb, 3, 1, 0, 0);
 }
@@ -11572,7 +11906,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &sc);
         float pv[8] = {renderer_origin_lower_left() && !strstr(path, "window") ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
-        vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+        vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pv);
         ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
         vkCmdDraw(cb, 3, 1, 0, 0);
         vk_end_rendering(cb);

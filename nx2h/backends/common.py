@@ -285,6 +285,10 @@ class BaseBackend:
     def hap_path(self, tag: str) -> Path:
         return self.root / "artifacts" / "release" / tag / f"totk-harmonyos-{tag}-signed.hap"
 
+    def _ps(self) -> list:
+        """Command prefix for the backend's PowerShell scripts (backends needing PowerShell 7 can override this)."""
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+
     def hap(self, tag: str, icon=None):
         """The signed HAP with this game's bundle name and signing (signing.apply) and, given the game's icon (a file
         in the app's data folder), that icon: AppScope's app_icon is moved aside to the ignored prepared/nx2h-stage
@@ -301,8 +305,7 @@ class BaseBackend:
             self._swap_icon(Path(icon))
         use = device.find_deveco().use   # named outright too: a local.ohos.ps1 the script reads may set TOTK_DEVECO
         try:
-            code, _ = self._run("hap", ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                        str(self.root / "native-harmonyos" / "build_hap.ps1"), "-Tag", tag]
+            code, _ = self._run("hap", self._ps() + [str(self.root / "native-harmonyos" / "build_hap.ps1"), "-Tag", tag]
                                 + (["-DevEcoRoot", str(use.root)] if use else []))
         finally:
             self._restore_icon()

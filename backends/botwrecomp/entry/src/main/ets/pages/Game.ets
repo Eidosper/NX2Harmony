@@ -13,7 +13,8 @@ import { BotwSettings } from '../components/Settings/SettingsModel';
 import { SettingsPanel } from '../components/Settings/SettingsPanel';
 import { LoadingOverlay, BootTracker, FRAMES_TO_SHOW } from '../components/Loading/LoadingOverlay';
 import { GameMenu } from '../components/Menu/GameMenu';
-import { screenLongSide, screenShortSide, runtimeGameVersion } from '../common/Device';
+import { CheatPanel } from '../components/Cheat/CheatPanel';
+import { screenLongSide, screenShortSide, runtimeGameVersion, screenMaxRefreshHz, logDisplayRefresh, logDisplayHdr } from '../common/Device';
 import { badge, icon } from '../common/Icons';
 import { Ui, alpha } from '../common/Theme';
 import { GameProfile } from '../common/GameProfile';
@@ -33,6 +34,10 @@ struct Game {
   @State areaHeight: number = 0;
   @State dualStick: boolean = false;
   @State standardPad: boolean = false;   // the Switch's own on-screen layout (setting touch_layout)
+  @State padScale: number = 1.0;         // 虚拟按键大小（setting pad_size，80%–130%）
+  @State padCustom: string = '';         // saved custom key centres "mask:x:y;..." (setting pad_layout_custom)
+  @State padCustomEnabled: boolean = false; // setting pad_layout === custom
+  @State padEditMode: boolean = false;   // dragging keys to reposition them (in-game pad layout editor)
   @State showSettings: boolean = false;
   @State showCheats: boolean = false;
   @State cheats: boolean = false;
@@ -65,8 +70,7 @@ struct Game {
     }
   }
 
-  // Settings apply at the next start: save them (settings.json + botwrecompandroid.ini + botwrecomp_launcher.ini) and
-  // restart the app straight back into this page.
+  // Save and restart the app straight back into this page (needed only for options marked 需要重启游戏).
   private applySettings(): void {
     const context = this.context();
     try {
@@ -76,6 +80,29 @@ struct Game {
       context.getApplicationContext().restartApp(want);
     } catch (e) {
       hilog.error(0x4D47, 'NGGame', 'apply settings: %{public}s', String(e));
+    }
+  }
+
+  // Save and apply without restarting: ArkTS control state updates immediately, runtime video/render/audio options
+  // go through hotapply.c (resolution/dynamic/output reload on the next presented frame, frame-rate tier is re-sent
+  // to the XComponent, other toggles are read every frame by the runtime).
+  private applySettingsHot(): void {
+    const context = this.context();
+    try {
+      this.settings.save(context.filesDir, screenLongSide(), screenShortSide());
+      this.standardPad = this.settings.get('touch_layout') === 'standard';
+      this.dualStick = this.settings.get('look_mode') === 'dualstick';
+      this.cheats = this.settings.get('cheats') === 'on';
+      this.touchMode = this.settings.get('touch_mode') === 'on' ? 'show' : 'auto';
+      this.readPadPreference(context.filesDir);
+      this.padEditMode = false;
+      this.updateTouch();
+      const r = botw.hotApplySettings(context.filesDir);
+      hilog.info(0x4D47, 'NGGame', 'hot apply settings: %{public}s', r);
+      this.showSettings = false;
+      this.getUIContext().getPromptAction().showToast({ message: '已应用（无需重启游戏）' });
+    } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'hot apply settings: %{public}s', String(e));
     }
   }
 
@@ -98,21 +125,67 @@ struct Game {
   }
 
   private updateTouch(): void {
-    this.touchShown = this.touchMode === 'show' ||
-      (this.touchMode === 'auto' && (this.controllers === 0 || this.settings.get('touch_mode') === 'always'));
+    // Setting 始终显示虚拟手柄 (touch_mode=on) keeps the pad on even with a pad attached; otherwise a connected
+    // physical controller hides the on-screen keys, and without one auto/show shows them (hide hides them).
+    this.touchShown = this.touchMode === 'show' || (this.controllers === 0 && this.touchMode !== 'hide');
   }
 
-  // Once a second: the on-screen controls hide while a controller is connected (touchMode auto).
-  private checkControllers(): void {
-    const status: GamepadStatus = botw.gamepadStatus();
-    const n = Math.max(0, status.count);
-    if (n > 0 && this.controllers === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '已连接手柄' + (status.name.length > 0 ? '：' + status.name : '') });
-    } else if (n === 0 && this.controllers > 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '手柄已断开' });
+  private readPadScale(): number {
+    const n = Number(this.settings.get('pad_size'));
+    return Number.isFinite(n) && n >= 70 && n <= 140 ? n / 100 : 1.0;
+  }
+
+  private readPadPreference(filesDir: string): void {
+    try { this.settings = BotwSettings.load(filesDir); } catch (e) {}
+    this.padCustom = this.settings.get('pad_layout_custom');
+    this.padCustomEnabled = this.settings.get('pad_layout') === 'custom';
+    this.padScale = this.readPadScale();
+    this.standardPad = this.settings.get('touch_layout') === 'standard';
+  }
+
+  private onPadMove(data: string): void {
+    this.padCustom = data;
+    this.padCustomEnabled = true;
+    this.settings.set('pad_layout_custom', data);
+    this.settings.set('pad_layout', 'custom');
+  }
+
+  private resetPadCustom(): void {
+    this.padCustom = '';
+    this.padCustomEnabled = false;
+    this.settings.set('pad_layout_custom', '');
+    this.settings.set('pad_layout', 'auto');
+    try { this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide()); } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'save pad layout: %{public}s', String(e));
     }
-    this.controllers = n;
-    this.updateTouch();
+    this.getUIContext().getPromptAction().showToast({ message: '已恢复默认按键位置' });
+  }
+
+  private finishPadEdit(): void {
+    this.padEditMode = false;
+    try {
+      this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide());
+      this.getUIContext().getPromptAction().showToast({ message: this.padCustomEnabled ? '按键位置已保存' : '按键位置为默认布局' });
+    } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'finish pad edit: %{public}s', String(e));
+    }
+  }
+
+  // Four times a second: the on-screen controls hide while a controller is connected.
+  private checkControllers(): void {
+    try {
+      const status: GamepadStatus = botw.gamepadStatus();
+      const n = Math.max(0, status.count);
+      if (n > 0 && this.controllers === 0) {
+        this.getUIContext().getPromptAction().showToast({ message: '已连接手柄' + (status.name.length > 0 ? '：' + status.name : '') });
+      } else if (n === 0 && this.controllers > 0) {
+        this.getUIContext().getPromptAction().showToast({ message: '手柄已断开' });
+      }
+      this.controllers = n;
+      this.updateTouch();
+    } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'gamepad status: %{public}s', String(e));
+    }
   }
 
   // Four times a second until the first picture: the loading screen's stage and progress.
@@ -143,13 +216,26 @@ struct Game {
     this.standardPad = this.settings.get('touch_layout') === 'standard';
     this.dualStick = this.settings.get('look_mode') === 'dualstick';
     this.cheats = this.settings.get('cheats') === 'on';
-    this.touchMode = this.settings.get('touch_mode') === 'always' ? 'show' : 'auto';
+    this.touchMode = this.settings.get('touch_mode') === 'on' ? 'show' : 'auto';
+    this.readPadPreference(filesDir);
+    this.padEditMode = false;
+    try {
+      botw.setEnv('LARECOMP_VK_PROF', this.settings.get('perf_profile') === 'on' ? '1' : '');
+      botw.setEnv('LARECOMP_LOG_PACE', this.settings.get('perf_pace') === 'on' ? '1' : '');
+    } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'perf env: %{public}s', String(e));
+    }
+    botw.setDisplayMaxHz(screenMaxRefreshHz());
+    logDisplayRefresh('game-before-start');
+    logDisplayHdr('game-before-start');
     hilog.info(0x4D47, 'NGGame', 'start: %{public}s', botw.start(filesDir));
+    setTimeout(() => { logDisplayRefresh('game+3s'); }, 3000);
+    setTimeout(() => { logDisplayRefresh('game+8s'); }, 8000);
     botw.onTextInput((req: TextRequest) => {
       this.textValue = req.initial;
       this.textAsk = req;
     });
-    this.poll = setInterval(() => { this.checkControllers(); }, 1000);
+    this.poll = setInterval(() => { this.checkControllers(); }, 250);
     this.bootPoll = setInterval(() => { this.checkBoot(); }, 250);
     this.checkBoot();
   }
@@ -166,6 +252,10 @@ struct Game {
 
   // The back gesture opens and closes the game menu; it never leaves the game by itself.
   onBackPress(): boolean {
+    if (this.padEditMode) {
+      this.finishPadEdit();
+      return true;
+    }
     if (this.showCheats) {
       this.showCheats = false;
     } else if (this.showSettings) {
@@ -222,12 +312,29 @@ struct Game {
           .transition(TransitionEffect.OPACITY)
       }
       if (this.areaWidth > 0 && this.areaHeight > 0) {
-        if (this.touchShown && !this.loading) {
+        if ((this.touchShown || this.padEditMode) && !this.loading) {
           PhoneControls({ areaWidth: this.areaWidth, areaHeight: this.areaHeight, dualStick: this.dualStick,
-            standard: this.standardPad })
+            standard: this.standardPad, padScale: this.padScale,
+            customPositions: this.padCustomEnabled || this.padEditMode ? this.padCustom : '',
+            editMode: this.padEditMode,
+            onCustomMove: (data: string) => { this.onPadMove(data); } })
             .position({ x: 0, y: 0 })
         }
+        if (this.padEditMode) {
+          Row({ space: 10 }) {
+            Text('拖动虚拟按键调整位置（摇杆保持默认）').fontSize(12).fontColor(Ui.text).layoutWeight(1)
+            GameButton({ label: '恢复默认', onTap: () => { this.resetPadCustom(); } })
+            GameButton({ label: '完成', primary: true, onTap: () => { this.finishPadEdit(); } })
+          }
+          .width('92%')
+          .padding({ left: 14, right: 10, top: 8, bottom: 8 })
+          .borderRadius(14)
+          .backgroundColor(alpha(Ui.bg2, 0.92))
+          .border({ width: 1.2, color: alpha(GameProfile.accent, 0.6) })
+          .position({ x: this.areaWidth * 0.04, y: 16 })
+        }
         // the game menu's pull tab: small and faint at the top centre, out of the keys' way; its touch area is larger
+        if (!this.padEditMode) {
         Stack() {
           Image(icon('dpad_down')).width(11).height(11).fillColor(Ui.text)
         }
@@ -240,14 +347,21 @@ struct Game {
         .responseRegion({ x: -14, y: 0, width: 92, height: 34 })
         .onClick(() => { this.menuOpen = true; })
         .accessibilityText('游戏菜单')
+        }
       }
       if (this.menuOpen) {
         GameMenu({ touchMode: this.touchMode, dualStick: this.dualStick, standard: this.standardPad, cheats: this.cheats,
           onResume: () => { this.menuOpen = false; },
           onSettings: () => {
             this.settings = BotwSettings.load(this.context().filesDir);
+            this.readPadPreference(this.context().filesDir);
+            this.padEditMode = false;
             this.menuOpen = false;
             this.showSettings = true;
+          },
+          onEditPad: () => {
+            this.menuOpen = false;
+            this.padEditMode = true;
           },
           onTouchMode: () => {
             this.touchMode = this.touchMode === 'auto' ? 'show' : this.touchMode === 'show' ? 'hide' : 'auto';
@@ -280,34 +394,36 @@ struct Game {
               Image(badge('sparkle')).width(34).height(34).margin({ right: 10 })
               Column() {
                 Text('作 弊 器').fontSize(11).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
-                Text('阶段三占位').fontSize(18).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
+                Text('游戏内即时生效').fontSize(18).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
               Stack() {
                 Image(icon('close')).width(16).height(16).fillColor(Ui.text2)
               }.width(36).height(36).borderRadius(18).backgroundColor(alpha(Ui.card2, 0.9))
               .onClick(() => { this.showCheats = false; })
             }.width('100%')
-            Text('作弊功能将在阶段三接入，当前先留白。').fontSize(14).fontColor(Ui.text2).margin({ top: 14 })
-            Text('打开「开启作弊」后可从游戏内下拉菜单第三排中间、视角操作后直接打开此页。').fontSize(11)
-              .fontColor(Ui.text3).margin({ top: 8 })
-            Row() {
-              GameButton({ label: '关闭', primary: true, onTap: () => { this.showCheats = false; } })
-            }.width('100%').justifyContent(FlexAlign.End).margin({ top: 16 })
+            CheatPanel({ inGame: true, onClose: () => { this.showCheats = false; } })
+              .margin({ top: 8 })
           }
-          .width(560)
+          .width(620)
           .padding(18)
           .borderRadius({ topLeft: 24, bottomRight: 24, topRight: 8, bottomLeft: 8 })
           .backgroundColor(alpha(Ui.bg2, 0.97))
           .border({ width: 1.5, color: alpha(GameProfile.accent, 0.55) })
           .shadow({ radius: 36, color: alpha(GameProfile.accent, 0.25) })
+          .onClick(() => {})
         }.width('100%').height('100%')
       }
       if (this.showSettings) {
         Stack() {
           Column().width('100%').height('100%').backgroundColor('#A6000000')
           Column() {
-            SettingsPanel({ settings: $settings, gameVersion: runtimeGameVersion(), applyLabel: '应用并重启',
-              onApply: () => { this.applySettings(); }, onClose: () => { this.showSettings = false; } })
+            SettingsPanel({ settings: $settings, gameVersion: runtimeGameVersion(), inGame: true,
+              onApply: () => { this.applySettings(); }, onHotApply: () => { this.applySettingsHot(); },
+              onClose: () => {
+                this.showSettings = false;
+                // 取消: discard edits that were not applied (the panel edited the in-memory map only).
+                try { this.settings = BotwSettings.load(this.context().filesDir); } catch (e) {}
+              } })
           }
           .width('88%').height('92%')
           .padding(14)

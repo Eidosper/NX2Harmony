@@ -23,16 +23,19 @@ export class GameProfile {
 // The on-screen keys (custom layout): Switch button bits (nn::hid), place as fractions of the game area, size factor,
 // ring colour. A mask of 0 marks an action that has no verified hook yet (shown dimmed).
 export const ACTION_KEYS: KeySpec[] = [
-  new KeySpec('盾牌', 'shield', 256, 0.055, 0.28, 1, '#5B8CFF'),
-  new KeySpec('弓箭', 'bow', 512, 0.13, 0.28, 1, '#FFB443'),
-  new KeySpec('能力', 'ability', 64, 0.205, 0.28, 1, '#9B7BFF'),
-  new KeySpec('投掷', 'throw', 128, 0.28, 0.28, 1, '#FF9F43'),
-  new KeySpec('蹲下', 'crouch', 16, 0.055, 0.46, 1, ''),
-  new KeySpec('望远', 'scope', 32, 0.13, 0.46, 1, ''),
-  new KeySpec('上', 'dpad_up', 8192, 0.205, 0.40, 0.8, ''),
-  new KeySpec('下', 'dpad_down', 32768, 0.205, 0.56, 0.8, ''),
-  new KeySpec('左', 'dpad_left', 4096, 0.15, 0.48, 0.8, ''),
-  new KeySpec('右', 'dpad_right', 16384, 0.26, 0.48, 0.8, ''),
+  new KeySpec('盾牌', 'shield', 256, 0.30, 0.28, 1, '#5B8CFF'),
+  new KeySpec('弓箭', 'bow', 512, 0.375, 0.28, 1, '#FFB443'),
+  new KeySpec('能力', 'ability', 64, 0.45, 0.28, 1, '#9B7BFF'),
+  new KeySpec('投掷', 'throw', 128, 0.525, 0.28, 1, '#FF9F43'),
+  new KeySpec('蹲下', 'crouch', 16, 0.30, 0.46, 1, ''),
+  new KeySpec('望远', 'scope', 32, 0.375, 0.46, 1, ''),
+  // D-pad: same cross position and 0.9 size factor as the original NX2Harmony backend
+  // (components/Controls/StandardKeys.ets), a clean cross above the left stick instead of overlapping the
+  // action buttons in the middle of the screen.
+  new KeySpec('上', 'dpad_up', 8192, 0.13, 0.30, 0.9, ''),
+  new KeySpec('左', 'dpad_left', 4096, 0.06, 0.42, 0.9, ''),
+  new KeySpec('右', 'dpad_right', 16384, 0.20, 0.42, 0.9, ''),
+  new KeySpec('下', 'dpad_down', 32768, 0.13, 0.54, 0.9, ''),
   new KeySpec('地图', 'map', 2048, 0.40, 0.085, 0.75, '', 1.12),
   new KeySpec('菜单', 'menu', 1024, 0.60, 0.085, 0.75, '', 1.12),
   new KeySpec('确定', 'check', 1, 0.875, 0.28, 0.75, '#35D07F', 2.2),

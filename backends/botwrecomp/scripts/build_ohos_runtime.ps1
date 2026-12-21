@@ -60,7 +60,8 @@ $c += Get-ChildItem "$stage\runtime\services" -Filter *.c
 $c += Get-ChildItem "$stage\runtime\nvn" -Filter *.c
 $c += Get-ChildItem "$stage\runtime\nvn\maxwell" -Filter *.c
 $c += Get-ChildItem "$stage\runtime\nvn\vulkan" -Filter *.c | Where-Object { $_.Name -notin @('android_driver.c', 'shaders.c') }
-$c += Get-Item "$stage\runtime\nvn\vulkan\nolsfg\lsfg_stub.c"
+# OHOS frame generation: overlay/runtime/ohos_fg.c provides vk_fg_status/vk_fg_frame (HMS FrameGeneration), replacing
+# upstream's nolsfg/lsfg_stub.c which is no longer compiled.
 $c += Get-Item "$stage\runtime\platform\openharmony.c"
 $c += Get-ChildItem "$stage\third_party\lzma" -Filter *.c
 $c += Get-Item "$stage\android\common\guest_window.c"
@@ -159,7 +160,8 @@ $objs += $shadersObj, $volk
 $rsp = "$work\link.rsp"
 $objs | ForEach-Object { '"' + ($_ -replace '\\', '/') + '"' } | Set-Content -LiteralPath $rsp -Encoding ascii
 $libs = @(('-L' + ($sdl -replace '\\', '/') + '/lib'), '-lSDL3', '-lhilog_ndk.z', '-lc++', '-lc++abi', '-ldl', '-lm',
-    (($vpx -replace '\\', '/') + '/lib/libvpx.a'), '-lnative_media_vdec', '-lnative_media_codecbase', '-lnative_media_core')
+    (($vpx -replace '\\', '/') + '/lib/libvpx.a'), '-lnative_media_vdec', '-lnative_media_codecbase', '-lnative_media_core',
+    '-lnative_window')
 if (-not $StubShaders) { $libs = @(('-L' + ($deps -replace '\\', '/') + '/lib'), '-lshaderc_shared') + $libs }
 $outSo = "$work\libmain.so"
 & $clang --target=aarch64-linux-ohos "--sysroot=$sysroot" -shared -fuse-ld=lld '-Wl,-soname,libmain.so' `

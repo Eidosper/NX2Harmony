@@ -56,6 +56,7 @@ export struct GameMenu {
   onTouchMode: () => void = () => {};
   onToggleLook: () => void = () => {};
   onLayout: () => void = () => {};
+  onEditPad: () => void = () => {};
   onCheats: () => void = () => {};
   onHome: () => void = () => {};
 
@@ -96,11 +97,14 @@ export struct GameMenu {
         })
         .onClick(() => { this.onResume(); })
         Row({ space: 10 }) {
-          MenuTile({ badgeName: 'settings', label: '游戏设置', value: '应用后重启', onTap: () => { this.onSettings(); } })
+          MenuTile({ badgeName: 'settings', label: '游戏设置', value: '即时生效 / 部分需重启', onTap: () => { this.onSettings(); } })
           MenuTile({ badgeName: this.touchMode === 'hide' ? 'eye_off' : 'touch', label: '触屏按键',
             value: touchModeText(this.touchMode), onTap: () => { this.onTouchMode(); } })
           MenuTile({ badgeName: 'controller', label: '按键布局', value: this.standard ? '标准手柄' : '游戏定制',
             onTap: () => { this.onLayout(); } })
+        }.width('100%')
+        Row({ space: 10 }) {
+          MenuTile({ badgeName: 'controller', label: '按键位置', value: '拖动自定义', onTap: () => { this.onEditPad(); } })
         }.width('100%')
         Row({ space: 10 }) {
           MenuTile({ badgeName: this.dualStick ? 'sticks' : 'look', label: '视角操作', value: this.dualStick ? '双摇杆' : '划屏',

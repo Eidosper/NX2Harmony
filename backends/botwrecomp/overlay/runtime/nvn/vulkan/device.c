@@ -22,6 +22,11 @@
 #include "../../paths.h"
 #include "../../settings.h"
 #include "../../ui/menu.h"
+#include "../../ohos_hdr.h"
+#include "../../ohos_soc.h"
+#include "../../ohos_loadtest.h"
+#include "../../ohos_xeg.h"
+#include "../../ohos_rt.h"
 #include "vk.h"
 #ifndef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
 #define VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME "VK_ANDROID_external_memory_android_hardware_buffer"
@@ -42,15 +47,18 @@ VkG g_vk;
 // switched between a driver of their own (Settings > Video > Driver) and the system's: the other driver's file was
 // read, refused, then overwritten. "-fp0": compiled with the host's FPCR (vk_fp_host below); the old single file may hold
 // pipelines compiled with the game's flush-to-zero, so it is not read, only removed after this driver's first save.
-static char pcache_path[96];
+static char pcache_path[104];
+static bool g_pcache_rt;  // RT-P0: device created with Vulkan RT extensions/features -> separate driver pipeline cache
 static const char *pcache_file(void) {
     if (!pcache_path[0]) {
         const uint8_t *u = g_vk.props.pipelineCacheUUID;
-        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
-                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0%s.bin",
+                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15],
+                 g_pcache_rt ? "-rt" : "");
     }
     return pcache_path;
 }
+bool vk_device_rt_enabled(void) { return g_pcache_rt; }  // RT / non-RT namespace selector for prewarm list + seed
 const char *vk_pipeline_cache_file(void) { return pcache_file(); }
 #define PCACHE_FILE pcache_file()
 #else
@@ -96,6 +104,25 @@ static void create_instance(void) {
     const char *ext[16];
     uint32_t n_ext = 0;
     for (Uint32 i = 0; i < n_sdl && n_ext < 14; i++) ext[n_ext++] = sdl_ext[i];
+#ifdef __OHOS__
+    // Needed so vkGetPhysicalDeviceSurfaceFormatsKHR can report HDR10_ST2084 / other HDR color spaces on OHOS.
+    {
+        uint32_t nie = 0;
+        if (vkEnumerateInstanceExtensionProperties(NULL, &nie, NULL) == VK_SUCCESS && nie) {
+            VkExtensionProperties *ie = calloc(nie, sizeof *ie);
+            if (ie && vkEnumerateInstanceExtensionProperties(NULL, &nie, ie) == VK_SUCCESS) {
+                for (uint32_t k = 0; k < nie; k++) {
+                    if (!strcmp(ie[k].extensionName, "VK_EXT_swapchain_colorspace")) {
+                        if (n_ext < 15) ext[n_ext++] = "VK_EXT_swapchain_colorspace";
+                        LOG("[hdr] instance extension VK_EXT_swapchain_colorspace enabled\n");
+                        break;
+                    }
+                }
+            }
+            free(ie);
+        }
+    }
+#endif
     bool validate = getenv("LARECOMP_VK_VALIDATION") != NULL;
     if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -592,6 +619,26 @@ static void create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
+    ohos_hdr_load();
+    ohos_soc_ensure_init();  // write cache/soc-topology.txt even if no guest thread reached plat_thread_unpin()
+    ohos_xeg_probe(g_vk.phys);  // diagnostic XEngine/RT capability report (cache/xeg-caps.txt)
+    bool hdr_want = ohos_hdr_requested_mode() != OHOS_HDR_MODE_OFF;
+    bool hdr_meta_avail = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    bool hdr_vivid_avail = has_ext(ep, ne, VK_HUAWEI_HDR_VIVID_EXTENSION_NAME);
+    bool hdr_vivid_feat = false;
+    if (hdr_vivid_avail) {
+        VkPhysicalDeviceHdrVividFeaturesHUAWEI hv_have = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HDR_VIVID_FEATURES_HUAWEI};
+        VkPhysicalDeviceFeatures2 hv_q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &hv_have};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &hv_q);
+        hdr_vivid_feat = hv_have.hdrVivid != VK_FALSE;
+    }
+    ohos_hdr_set_device_caps(hdr_meta_avail, hdr_vivid_avail, hdr_vivid_feat);
+    bool hdr_use_meta = hdr_want && hdr_meta_avail;
+    bool hdr_use_vivid = hdr_want && ohos_hdr_requested_mode() == OHOS_HDR_MODE_VIVID && hdr_vivid_avail && hdr_vivid_feat;
+    LOG("[hdr] device caps: want=%d hdr_meta_ext=%d vivid_ext=%d vivid_feature=%d use_meta=%d use_vivid=%d\n",
+        hdr_want ? 1 : 0, hdr_meta_avail ? 1 : 0, hdr_vivid_avail ? 1 : 0, hdr_vivid_feat ? 1 : 0,
+        hdr_use_meta ? 1 : 0, hdr_use_vivid ? 1 : 0);
     if (getenv("LARECOMP_VK_LIST_EXT"))  // (=1: the driver's device extensions, for comparing drivers)
         for (uint32_t i = 0; i < ne; i++) LOG("[vk] device extension %s %u\n", ep[i].extensionName, ep[i].specVersion);
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -618,6 +665,41 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
+    // RT-P0: query Vulkan ray tracing features only when the user asked for RT.  Nothing RT is enabled on
+    // devices that do not advertise the full set (9050/9030 expected, 9020/8020 fall back to RT off).
+    bool rt_req = ohos_rt_requested();
+    bool rt_ext_as = has_ext(ep, ne, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    bool rt_ext_dho = has_ext(ep, ne, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    bool rt_ext_bda = has_ext(ep, ne, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    bool rt_ext_rq = has_ext(ep, ne, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    bool rt_ext_rtp = has_ext(ep, ne, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR rt_as_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rt_rq_have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_rtp_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    bool rt_dev_want = false;
+    if (rt_req && rt_ext_as && rt_ext_dho && rt_ext_rq && rt_ext_rtp) {
+        VkPhysicalDeviceFeatures2 rq2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        rt_rtp_have.pNext = rq2.pNext, rq2.pNext = &rt_rtp_have;
+        rt_rq_have.pNext = rq2.pNext, rq2.pNext = &rt_rq_have;
+        rt_as_have.pNext = rq2.pNext, rq2.pNext = &rt_as_have;
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &rq2);
+        bool rt_bda = g_vk.api >= VK_API_VERSION_1_2 || rt_ext_bda;
+        rt_dev_want = rt_bda && rt_as_have.accelerationStructure == VK_TRUE && rt_rq_have.rayQuery == VK_TRUE &&
+                      rt_rtp_have.rayTracingPipeline == VK_TRUE;
+        LOG("[rt] device RT probe: req=%d ext as=%d dho=%d bda=%d rq=%d rtp=%d feat as=%d rq=%d rtp=%d bda=%d -> %s\n",
+            rt_req ? 1 : 0, rt_ext_as, rt_ext_dho, rt_ext_bda, rt_ext_rq, rt_ext_rtp,
+            rt_as_have.accelerationStructure, rt_rq_have.rayQuery, rt_rtp_have.rayTracingPipeline, rt_bda,
+            rt_dev_want ? "enable" : "off");
+    } else if (rt_req) {
+        LOG("[rt] device RT probe: requested but extensions missing (as=%d dho=%d bda=%d rq=%d rtp=%d) -> off\n",
+            rt_ext_as, rt_ext_dho, rt_ext_bda, rt_ext_rq, rt_ext_rtp);
+    }
+    // A device created with the RT extensions/features has its own driver pipeline cache file so an RT launch never
+    // reads or overwrites the non-RT cache (and vice versa); learned prewarm keys stay shared.
+    g_pcache_rt = rt_dev_want;
+    if (rt_dev_want) LOG("[rt] pipeline cache file uses the -rt suffix\n");
 #endif
     const char *ext[48];
     uint32_t n_ext = 0;
@@ -650,6 +732,18 @@ static void create_device(void) {
     }
     for (size_t i = 0; i < N_COMPAT_EXT; i++)
         if (g_vk.api < COMPAT_EXT[i].below && cg[COMPAT_EXT[i].optional]) ext[n_ext++] = COMPAT_EXT[i].name;
+#endif
+    if (hdr_use_meta) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+    if (hdr_use_vivid) ext[n_ext++] = VK_HUAWEI_HDR_VIVID_EXTENSION_NAME;
+#if defined(__ANDROID__) || defined(__OHOS__)
+    if (rt_dev_want) {  // RT-P0: only when the user asked and every RT extension/feature is present
+        ext[n_ext++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+        if (g_vk.api < VK_API_VERSION_1_2) ext[n_ext++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
+        LOG("[rt] enabling Vulkan RT extensions (AS/DHO/BDA/RQ/RTP)\n");
+    }
 #endif
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -903,7 +997,11 @@ static void create_device(void) {
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .timelineSemaphore = VK_TRUE, .shaderInt8 = VK_TRUE, .samplerMirrorClampToEdge = VK_TRUE,
                                             .uniformAndStorageBuffer8BitAccess = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
-                                            .scalarBlockLayout = h12.scalarBlockLayout, .pNext = &f13};
+                                            .scalarBlockLayout = h12.scalarBlockLayout,
+#if defined(__ANDROID__) || defined(__OHOS__)
+                                            .bufferDeviceAddress = rt_dev_want ? VK_TRUE : VK_FALSE,
+#endif
+                                            .pNext = &f13};
     VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                                             .storageBuffer16BitAccess = VK_TRUE, .pNext = &f12};
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, .deviceFault = VK_TRUE,
@@ -979,6 +1077,7 @@ static void create_device(void) {
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
     b->samplerAnisotropy = h->samplerAnisotropy;
+    g_vk.sampler_anisotropy = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
 #if defined(__ANDROID__) || defined(__OHOS__)
     b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;  // (Adreno: the game's ASTC textures as they are)
@@ -1099,6 +1198,28 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 #endif
+    VkPhysicalDeviceHdrVividFeaturesHUAWEI hdr_vivid_enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HDR_VIVID_FEATURES_HUAWEI, .hdrVivid = VK_TRUE};
+    if (hdr_use_vivid) {
+        hdr_vivid_enable.pNext = f.pNext;
+        f.pNext = &hdr_vivid_enable;
+    }
+#if defined(__ANDROID__) || defined(__OHOS__)
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR rt_as_enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .accelerationStructure = VK_TRUE};
+    VkPhysicalDeviceRayQueryFeaturesKHR rt_rq_enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = VK_TRUE};
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_rtp_enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, .rayTracingPipeline = VK_TRUE};
+    if (rt_dev_want) {
+        rt_rtp_enable.pNext = f.pNext;
+        f.pNext = &rt_rtp_enable;
+        rt_rq_enable.pNext = f.pNext;
+        f.pNext = &rt_rq_enable;
+        rt_as_enable.pNext = f.pNext;
+        f.pNext = &rt_as_enable;
+    }
+#endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = 1, .pQueuePriorities = &prio};
@@ -1128,6 +1249,7 @@ static void create_device(void) {
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
+                                 .flags = rt_dev_want ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0,
                                  .vulkanApiVersion = VK_API_VERSION_1_3};
 #if defined(__ANDROID__) || defined(__OHOS__)
     ai.vulkanApiVersion = g_vk.api;
@@ -1197,10 +1319,36 @@ static void create_device(void) {
     free(data);
 }
 
+static bool pcache_write_file(const void *data, size_t sz) {
+    mkdir("cache", 0755);
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = fwrite(data, 1, sz, f) == sz;
+    fclose(f);
+    if (!ok) { remove(tmp); return false; }
+    remove(PCACHE_FILE);
+    if (rename(tmp, PCACHE_FILE) != 0) return false;
+#if defined(__ANDROID__) || defined(__OHOS__)
+    remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#endif
+    return true;
+}
+
 void vk_pipeline_cache_save(void) {
     if (!g_vk.pcache) return;
+    {   // OHOS Maleoon: never serialize while a pipeline build is in flight (see exec.c vk_pcache_quiescent)
+        extern bool vk_pcache_quiescent(void);
+        if (!vk_pcache_quiescent()) return;
+    }
     size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
+    VkResult qr = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL);
+    if (qr != VK_SUCCESS || !sz) {
+        static int told;
+        if (told++ < 8) LOG("[vk-cache] save query failed: r=%d sz=%zu\n", (int)qr, sz);
+        return;
+    }
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
     if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
@@ -1212,23 +1360,8 @@ void vk_pipeline_cache_save(void) {
         LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
         return;
     }
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
-        mkdir("cache", 0755);
-        char tmp[128];
-        snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) {
-                remove(PCACHE_FILE);
-                rename(tmp, PCACHE_FILE);
-#if defined(__ANDROID__) || defined(__OHOS__)
-                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
-#endif
-            }
-        }
-    }
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS)
+        pcache_write_file(data, sz);
     free(data);
 }
 
@@ -1339,6 +1472,7 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 #endif
 
 static void create_swapchain(void) {
+    ohos_hdr_load();
     VkSurfaceCapabilitiesKHR caps;
 #if defined(__ANDROID__) || defined(__OHOS__)
     VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
@@ -1392,13 +1526,59 @@ static void create_swapchain(void) {
     if (nf > 64) nf = 64;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
 #endif
+    #ifdef __OHOS__
+    for (uint32_t i = 0; i < nf; i++)
+        LOG("[hdr] surface format[%u]: fmt=%#x (%s) cs=%#x (%s)\n", i, (unsigned)fmts[i].format,
+            ohos_hdr_format_name(fmts[i].format), (unsigned)fmts[i].colorSpace, ohos_hdr_colorspace_name(fmts[i].colorSpace));
+#endif
     // scanout shows the bytes the game wrote (see the raw views in the present pass): a UNORM swapchain like Metal's
     VkSurfaceFormatKHR sf = fmts[0];
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (nf == 1 && sf.format == VK_FORMAT_UNDEFINED) sf.format = VK_FORMAT_B8G8R8A8_UNORM;
 #endif
+#ifdef __OHOS__
+    bool hdr_want_sc = ohos_hdr_requested_mode() != OHOS_HDR_MODE_OFF;
+    if (hdr_want_sc) {
+        // Prefer a 10-bit UNORM surface with an HDR10/PQ colorSpace; fall back to 10-bit + sRGB colorSpace and let
+        // OHNativeWindow metadata/colorSpace carry HDR (or finally SDR if nothing supports it).
+        int best = -1, best_score = -1;
+        for (uint32_t i = 0; i < nf; i++) {
+            if (fmts[i].format == VK_FORMAT_UNDEFINED) continue;
+            if (!ohos_hdr_is_10bit_format(fmts[i].format)) continue;
+            int score = 10;
+            if (fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) score += 100;
+            else if (fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) score += 20;
+            if (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) score += 10;
+            if (score > best_score) best_score = score, best = (int)i;
+        }
+        if (best >= 0) {
+            sf = fmts[best];
+            LOG("[hdr] selected 10-bit surface: fmt=%s (%#x) cs=%s (%#x) score=%d\n", ohos_hdr_format_name(sf.format),
+                (unsigned)sf.format, ohos_hdr_colorspace_name(sf.colorSpace), (unsigned)sf.colorSpace, best_score);
+        } else {
+            LOG("[hdr] no 10-bit surface format advertised; staying SDR\n");
+        }
+    }
+    if (!hdr_want_sc || !ohos_hdr_is_10bit_format(sf.format)) {
+        for (uint32_t i = 0; i < nf; i++)
+            if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
+    }
+    bool hdr_candidate = hdr_want_sc && ohos_hdr_is_10bit_format(sf.format);
+    if (hdr_candidate && !prerot) {
+        // Render the whole frame (game + ImGui/overlay) into an intermediate SDR image and run present.frag once at
+        // frame end to convert the full frame sRGB/BT.709 -> BT.2020/PQ into the real 10-bit swapchain.
+        prerot = true;
+        prerot_mode = 0;
+        transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        real_ext = ext;
+        prerot_ext = real_ext;
+        LOG("[hdr] compose pass enabled (identity, no rotation): %ux%u intermediate -> %ux%u window\n", ext.width,
+            ext.height, real_ext.width, real_ext.height);
+    }
+#else
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
+#endif
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
@@ -1465,8 +1645,12 @@ static void create_swapchain(void) {
             VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
         }
         prerot_n = g_vk.sc_count;
-        LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
-            real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        if (prerot_mode)
+            LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
+                real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        else
+            LOG("[hdr] compose pass: intermediate %ux%u -> window images %ux%u (identity, final shader converts)\n", ext.width,
+                ext.height, real_ext.width, real_ext.height);
     }
 #else
     g_vk.sc_count = VK_MAX_SWAP_IMAGES;
@@ -1478,6 +1662,13 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+#ifdef __OHOS__
+    {
+        void *native_window = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                                     SDL_PROP_WINDOW_OPENHARMONY_WINDOW_POINTER, NULL);
+        ohos_hdr_apply_swapchain(g_vk.dev, g_vk.swapchain, native_window, sf.format, sf.colorSpace);
+    }
+#endif
 }
 
 static void recreate_swapchain(void) {
@@ -1910,6 +2101,13 @@ static uint64_t g_present_at;
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
+#if defined(__OHOS__)
+    {
+        extern volatile int g_movie_playing;
+        ohos_hdr_refresh_video(g_movie_playing != 0);
+        ohos_hdr_poll_live_metadata();
+    }
+#endif
     if (shot_path && !swapchain_readback) {
         LOG("[vk] window screenshot skipped: unsupported surface readback\n");
         shot_path = NULL;
@@ -2245,6 +2443,9 @@ void backend_present(NvnTexture *t) {
     frames++;
     total_frames++;
     g_frame_counter++;
+#if defined(__OHOS__)
+    ohos_loadtest_on_frame(SDL_GetTicksNS());
+#endif
 #if defined(__ANDROID__) || defined(__OHOS__)
     vk_timing_trace_frame(total_frames);
     if (!vk_async_on()) present_game_half();  // (same place as before; LARECOMP_VK_ASYNC: on the game's thread)
@@ -3008,6 +3209,14 @@ static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static bool pcs_req, pcs_up;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms;
+static uint64_t pcs_hash;
+static bool pcs_have_hash;
+static uint64_t pcache_hash(const void *data, size_t n) {
+    const uint8_t *p = data;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
 static unsigned pcs_big_mb(void) {
     const char *e = getenv("LARECOMP_PCACHE_BIG_MB");
     return e && *e ? (unsigned)strtoul(e, NULL, 10) : 32u;
@@ -3018,19 +3227,56 @@ static uint64_t pcs_big_wait_ms(void) {
 }
 static void pcs_save_if_grown(void) {
     if (!g_vk.dev || !g_vk.pcache) return;
+    // OHOS Maleoon: serializing while the driver builds pipelines lost the pipelines being built
+    extern bool vk_pcache_quiescent(void);
+    if (!vk_pcache_quiescent()) {
+        static int deferred;
+        if (deferred++ < 8) LOG("[vk-cache] save deferred: a pipeline is being built\n");
+        return;
+    }
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    VkResult qr = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL);
+    if (qr != VK_SUCCESS || !sz) {
+        static int told;
+        if (told++ < 3) LOG("[vk-cache] probe failed: r=%d sz=%zu\n", (int)qr, sz);
+        return;
+    }
+    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
+        static bool told;
+        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", sz); }
+        return;
+    }
+    void *data = malloc(sz);
+    if (!data) return;
+    size_t got = sz;
+    qr = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &got, data);
+    if (qr != VK_SUCCESS || got > sz) {
+        free(data);
+        static int told;
+        if (told++ < 3) LOG("[vk-cache] probe read failed: r=%d sz=%zu/%zu\n", (int)qr, got, sz);
+        return;
+    }
+    uint64_t h = pcache_hash(data, got);
+    if (pcs_have_hash && h == pcs_hash) { free(data); return; }
     if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
-    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
-    if (grown <= 65536) return;
     // (a large cache with little new in it: later, a rewrite is all of it)
-    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
-    vk_pipeline_cache_save();
-    pcs_saved = sz;
-    pcs_saved_ms = SDL_GetTicks();
-    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
-        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+    if (pcs_saved_ms && got >= ((size_t)pcs_big_mb() << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms() &&
+        (got > pcs_saved ? got - pcs_saved : 0) < (1u << 20)) { free(data); return; }
+    if (pcache_write_file(data, got)) {
+        uint64_t now = SDL_GetTicks();
+        long long diff_kb = ((long long)got - (long long)pcs_saved) >> 10;
+        LOG("[vk-cache] saved %zu KB (%+lld KB) in %llu ms (thread %d)\n", got >> 10,
+            diff_kb, (unsigned long long)(now - t0), (int)pcs_up);
+        pcs_saved = got;
+        pcs_saved_ms = now;
+        pcs_hash = h;
+        pcs_have_hash = true;
+    } else {
+        static int told;
+        if (told++ < 3) LOG("[vk-cache] write failed (%zu KB)\n", got >> 10);
+    }
+    free(data);
 }
 static void *pcache_saver(void *a) {
     (void)a;

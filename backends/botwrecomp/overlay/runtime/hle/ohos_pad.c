@@ -56,8 +56,43 @@ static int debug_on(void) {
 static uint64_t keys, hat, trig, edges;   // button events, D-pad axis, trigger axes; presses since the last frame tick
 static float axes[4];                     // lx, ly, rx, ry in -1..1, up positive
 static int seen, devices, available = -1; // available: -1 not tried, 0 no GameControllerKit, 1 monitors registered
+static int hw_seen;                        // a physical pad sent input (covers pads the kit reports as unknown type)
 static char device_name[96];
 static int by_label = 1;
+static GameController_ErrorCode (*p_all_devices)(GameDevice_AllDeviceInfos **);
+static GameController_ErrorCode (*p_count_devices)(const struct GameDevice_AllDeviceInfos *, int32_t *);
+static GameController_ErrorCode (*p_get_device_info)(const struct GameDevice_AllDeviceInfos *, const int32_t,
+                                                      GameDevice_DeviceInfo **);
+static GameController_ErrorCode (*p_destroy_all_devices)(GameDevice_AllDeviceInfos **);
+static uint64_t last_rescan_ns;
+
+// Some Bluetooth pads are reported by GameControllerKit as UNKNOWN type. Falling back to well-known controller
+// names keeps the on-screen keys hidden for them until the kit starts reporting their type (or an input arrives).
+static int name_looks_like_gamepad(const char *name) {
+    if (!name || !*name) return 0;
+    char low[sizeof device_name];
+    size_t j = 0;
+    for (size_t i = 0; name[i] && j + 1 < sizeof low; i++) {
+        char c = name[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        low[j++] = c;
+    }
+    low[j] = 0;
+    static const char *const kw[] = {
+        "gamepad", "controller", "joycon", "joy-con", "dualsense", "dualshock", "xbox", "xinput",
+        "wireless controller", "pro controller", "switch", "8bitdo", "flydigi", "gamesir", "backbone",
+        "\xe6\x89\x8b\xe6\x9f\x84"  /* 手柄 (UTF-8) */
+    };
+    for (unsigned i = 0; i < sizeof kw / sizeof *kw; i++)
+        if (strstr(low, kw[i])) return 1;
+    return 0;
+}
+
+static uint64_t mono_ns_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
 
 typedef GameController_ErrorCode (*button_reg_fn)(GamePad_ButtonInputMonitorCallback);
 typedef GameController_ErrorCode (*axis_reg_fn)(GamePad_AxisInputMonitorCallback);
@@ -86,6 +121,7 @@ static void button(const struct GamePad_ButtonEvent *e, int bit) {
     pthread_mutex_lock(&mu);
     key_locked(bit, action == DOWN);
     seen = 1;
+    hw_seen = 1;
     pthread_mutex_unlock(&mu);
 }
 #define BUTTON(name, bit) static void on_##name(const struct GamePad_ButtonEvent *e) { button(e, bit); }
@@ -137,9 +173,10 @@ static void on_axis(const struct GamePad_AxisEvent *e) {
         default: break;
     }
     seen = 1;
+    hw_seen = 1;
     pthread_mutex_unlock(&mu);
 }
-static void clear_hw_locked(void) { keys = hat = trig = edges = 0; memset(axes, 0, sizeof axes); }
+static void clear_hw_locked(void) { keys = hat = trig = edges = 0; memset(axes, 0, sizeof axes); hw_seen = 0; }
 static void on_device(const struct GameDevice_DeviceEvent *e) {
     GameDevice_StatusChangedType change = OFFLINE;
     if (!e || !p_dev_type || p_dev_type(e, &change) != GAME_CONTROLLER_SUCCESS) return;
@@ -154,7 +191,15 @@ static void on_device(const struct GameDevice_DeviceEvent *e) {
         if (p_info_destroy) p_info_destroy(&info);
     }
     // Only gamepads hide the on-screen controls: a Bluetooth watch is reported as an unknown-type device.
-    if (type == 0) {
+    // Accept an unknown-type device when its name clearly says it is a controller (some third-party pads).
+    int is_pad = type != 0;
+    if (!is_pad && name_looks_like_gamepad(name)) is_pad = 1;
+    if (!is_pad) {
+        if (change != ONLINE) {  // an unknown device went away: forget its input if no gamepad is known
+            pthread_mutex_lock(&mu);
+            if (!devices) hw_seen = 0;
+            pthread_mutex_unlock(&mu);
+        }
         if (debug_on())
             fprintf(stderr, "[botw-ohos] input device %s: %s (not a gamepad: the on-screen controls stay)\n",
                     change == ONLINE ? "connected" : "disconnected", name[0] ? name : "unnamed");
@@ -214,18 +259,31 @@ static void gamepad_start_once(void) {
     }
     GameController_ErrorCode (*reg_device)(GameDevice_DeviceMonitorCallback); SYM(reg_device, "OH_GameDevice_RegisterDeviceMonitor");
     int monitor = reg_device && reg_device(on_device) == GAME_CONTROLLER_SUCCESS;
-    GameController_ErrorCode (*all)(GameDevice_AllDeviceInfos **); GameController_ErrorCode (*count)(const struct GameDevice_AllDeviceInfos *, int32_t *);
-    GameController_ErrorCode (*all_destroy)(GameDevice_AllDeviceInfos **);
-    SYM(all, "OH_GameDevice_GetAllDeviceInfos"); SYM(count, "OH_GameDevice_AllDeviceInfos_GetCount"); SYM(all_destroy, "OH_GameDevice_DestroyAllDeviceInfos");
+    GameController_ErrorCode (*all)(GameDevice_AllDeviceInfos **) = NULL;
+    GameController_ErrorCode (*count)(const struct GameDevice_AllDeviceInfos *, int32_t *) = NULL;
+    GameController_ErrorCode (*all_destroy)(GameDevice_AllDeviceInfos **) = NULL;
+    SYM(all, "OH_GameDevice_GetAllDeviceInfos"); SYM(count, "OH_GameDevice_AllDeviceInfos_GetCount");
+    SYM(all_destroy, "OH_GameDevice_DestroyAllDeviceInfos");
+    p_all_devices = all; p_count_devices = count; p_destroy_all_devices = all_destroy;
     GameDevice_AllDeviceInfos *list = NULL; int32_t n = 0;
-    GameController_ErrorCode (*get_info)(const struct GameDevice_AllDeviceInfos *, const int32_t, GameDevice_DeviceInfo **);
+    GameController_ErrorCode (*get_info)(const struct GameDevice_AllDeviceInfos *, const int32_t, GameDevice_DeviceInfo **) = NULL;
     SYM(get_info, "OH_GameDevice_AllDeviceInfos_GetDeviceInfo");
+    p_get_device_info = get_info;
     if (all && count && all(&list) == GAME_CONTROLLER_SUCCESS && list) {
         int32_t total_devices = 0; if (count(list, &total_devices) != GAME_CONTROLLER_SUCCESS) total_devices = 0;
         for (int32_t i = 0; i < total_devices; i++) {   // gamepads only
             GameDevice_DeviceInfo *info = NULL; GameDevice_DeviceType dt = GAME_PAD; int pad = 1;
-            if (get_info && p_info_type && get_info(list, i, &info) == GAME_CONTROLLER_SUCCESS && info) {
-                if (p_info_type(info, &dt) == GAME_CONTROLLER_SUCCESS && dt == UNKNOWN) pad = 0;
+            if (get_info && get_info(list, i, &info) == GAME_CONTROLLER_SUCCESS && info) {
+                if (p_info_type && p_info_type(info, &dt) == GAME_CONTROLLER_SUCCESS && dt == UNKNOWN) {
+                    char *nm = NULL;
+                    pad = p_info_name && p_info_name(info, &nm) == GAME_CONTROLLER_SUCCESS &&
+                          name_looks_like_gamepad(nm);
+                }
+                if (pad && !device_name[0] && p_info_name) {
+                    char *nm = NULL;
+                    if (p_info_name(info, &nm) == GAME_CONTROLLER_SUCCESS && nm)
+                        snprintf(device_name, sizeof device_name, "%s", nm);
+                }
                 if (p_info_destroy) p_info_destroy(&info);
             }
             n += pad;
@@ -378,11 +436,60 @@ __attribute__((visibility("default"))) void botw_ohos_pad_key(int bit, int down)
     if (bit < 0 || bit > SW_DOWN) return;
     pthread_mutex_lock(&mu); key_locked(bit, down); seen = 1; publish_locked(0); pthread_mutex_unlock(&mu);
 }
+// The kit's connect callback is missed occasionally when a pad connects just before or during startup. Poll the
+// connected-device list at most once a second while no pad is known so the virtual controls still hide within ~1 s.
+static void gamepad_rescan_if_needed(void) {
+    if (available <= 0) return;
+    pthread_mutex_lock(&mu);
+    int need = devices == 0 && !hw_seen;
+    pthread_mutex_unlock(&mu);
+    if (!need) return;
+    uint64_t now = mono_ns_now();
+    if (last_rescan_ns && now - last_rescan_ns < 1000000000ull) return;
+    last_rescan_ns = now;
+    int n = 0;
+    char first[sizeof device_name] = "";
+    GameDevice_AllDeviceInfos *list = NULL;
+    if (p_all_devices && p_count_devices && p_all_devices(&list) == GAME_CONTROLLER_SUCCESS && list) {
+        int32_t total = 0;
+        if (p_count_devices(list, &total) != GAME_CONTROLLER_SUCCESS) total = 0;
+        for (int32_t i = 0; i < total; i++) {
+            GameDevice_DeviceInfo *info = NULL;
+            if (!p_get_device_info || p_get_device_info(list, i, &info) != GAME_CONTROLLER_SUCCESS || !info) continue;
+            int pad = 1;
+            GameDevice_DeviceType dt = GAME_PAD;
+            if (p_info_type && p_info_type(info, &dt) == GAME_CONTROLLER_SUCCESS && dt == UNKNOWN) {
+                char *nm = NULL;
+                pad = p_info_name && p_info_name(info, &nm) == GAME_CONTROLLER_SUCCESS && name_looks_like_gamepad(nm);
+            }
+            if (pad) {
+                n++;
+                if (!first[0] && p_info_name) {
+                    char *nm = NULL;
+                    if (p_info_name(info, &nm) == GAME_CONTROLLER_SUCCESS && nm)
+                        snprintf(first, sizeof first, "%s", nm);
+                }
+            }
+            if (p_info_destroy) p_info_destroy(&info);
+        }
+        if (p_destroy_all_devices) p_destroy_all_devices(&list);
+    }
+    if (n > 0) {
+        pthread_mutex_lock(&mu);
+        if (devices == 0) {
+            devices = n;
+            if (first[0]) memcpy(device_name, first, sizeof device_name);
+        }
+        pthread_mutex_unlock(&mu);
+    }
+}
+
 __attribute__((visibility("default"))) int botw_ohos_gamepad_status(char *name, size_t cap) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, gamepad_start_once);
+    gamepad_rescan_if_needed();
     pthread_mutex_lock(&mu);
-    int n = available > 0 ? devices : -1;
+    int n = available > 0 ? (devices > 0 ? devices : (hw_seen ? 1 : 0)) : -1;
     if (cap) snprintf(name, cap, "%s", device_name);
     pthread_mutex_unlock(&mu);
     return n;

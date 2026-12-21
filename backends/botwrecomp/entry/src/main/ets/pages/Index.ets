@@ -16,7 +16,8 @@ import { GameProfile } from '../common/GameProfile';
 import { Ui, alpha, formatBytes } from '../common/Theme';
 import { GameButton, StatusChip } from '../common/Widgets';
 import { badge } from '../common/Icons';
-import { runtimeGameVersion, screenLongSide, screenShortSide } from '../common/Device';
+import { runtimeGameVersion, screenLongSide, screenShortSide, screenMaxRefreshHz } from '../common/Device';
+import { loadSeedStats } from '../diagnostics/SeedStats';
 
 class TabItem {
   key: string;
@@ -36,7 +37,12 @@ struct Index {
   @State tab: string = 'settings';
   @State dataSize: number = -1;   // files/<dataDir>/romfs.bin in bytes, -1 when it is not there
   @State dlcInfo: string = '无 DLC';
-  @State seedReady: boolean = false;
+  @State seedCount: number = 0;
+  @State seedUses: number = 0;
+  @State seedRtCount: number = 0;
+  @State seedRtUses: number = 0;
+  @State focusGroup: string = '';
+  @State focusTick: number = 0;
   @State saveSlots: number = 0;
   @State glow: number = 0.25;     // the start button's breathing light
   @State directStart: boolean = false;   // 直接进入游戏: next cold launches skip the launcher
@@ -49,6 +55,7 @@ struct Index {
 
   aboutToAppear(): void {
     const filesDir = this.context().filesDir;
+    botw.setDisplayMaxHz(screenMaxRefreshHz());
     botw.start(filesDir);
     const view = AppStorage.get<string>('botwView') ?? '';
     AppStorage.setOrCreate('botwView', '');
@@ -117,9 +124,17 @@ struct Index {
       this.dlcInfo = '无 DLC';
     }
     try {
-      this.seedReady = fs.statSync(filesDir + '/' + GameProfile.seed).size > 0;
+      const st = loadSeedStats(filesDir, false);
+      this.seedCount = st.count;
+      this.seedUses = st.usesTotal;
+      const str = loadSeedStats(filesDir, true);
+      this.seedRtCount = str.count;
+      this.seedRtUses = str.usesTotal;
     } catch (e) {
-      this.seedReady = false;
+      this.seedCount = 0;
+      this.seedUses = 0;
+      this.seedRtCount = 0;
+      this.seedRtUses = 0;
     }
     try {
       this.saveSlots = new SaveStore(filesDir, this.context().cacheDir).currentSlots().length;
@@ -182,7 +197,7 @@ struct Index {
         Row() {
           Text('v' + GameProfile.version).fontSize(11).fontWeight(FontWeight.Bold).fontColor('#0B1118')
             .backgroundColor(GameProfile.accent).borderRadius(8).padding({ left: 8, right: 8, top: 2, bottom: 2 })
-          Text('鸿蒙原生运行').fontSize(11).fontColor(Ui.text2)
+          Text('鸿蒙原生运行 大肥鱼移植').fontSize(11).fontColor(Ui.text2)
             .backgroundColor(alpha(Ui.card2, 0.9)).borderRadius(8).padding({ left: 8, right: 8, top: 2, bottom: 2 })
             .margin({ left: 6 })
         }.margin({ top: 6 })
@@ -190,13 +205,32 @@ struct Index {
     }.width('100%').alignItems(VerticalAlign.Center)
   }
 
+  private fmtUses(n: number): string {
+    if (n >= 100000000) return (n / 100000000).toFixed(1) + ' 亿';
+    if (n >= 10000) return (n / 10000).toFixed(1) + ' 万';
+    return String(n);
+  }
+
   @Builder
   private chips() {
     Row({ space: 8 }) {
       StatusChip({ badgeName: 'data', label: '游戏数据', value: this.dataSize >= 0 ? formatBytes(this.dataSize) : '未推送',
         note: this.dlcInfo, state: this.dataSize >= 0 ? 0 : 2 }).layoutWeight(1)
-      StatusChip({ badgeName: 'shader', label: '着色器', value: this.seedReady ? '已就绪' : '首次生成',
-        state: this.seedReady ? 0 : 1 }).layoutWeight(1)
+      Column() {
+        StatusChip({ badgeName: 'shader', label: '管线种子',
+          value: (this.seedCount > 0 || this.seedRtCount > 0)
+            ? ('非RT ' + this.seedCount + ' / RT ' + this.seedRtCount + ' 条') : '未收集',
+          note: (this.seedCount > 0 || this.seedRtCount > 0)
+            ? ('触发 非RT ' + this.fmtUses(this.seedUses) + ' / RT ' + this.fmtUses(this.seedRtUses) + ' 次') : '通关后导出',
+          state: (this.seedCount > 0 || this.seedRtCount > 0) ? 0 : 1 }).width('100%')
+      }
+      .layoutWeight(1)
+      .onClick(() => {
+        this.tab = 'settings';
+        this.focusGroup = '诊断';
+        this.focusTick++;
+        this.checkData();
+      })
       StatusChip({ badgeName: 'slot', label: '存档', value: this.saveSlots > 0 ? this.saveSlots + ' 个' : '还没有',
         state: 0 }).layoutWeight(1)
     }.width('100%')
@@ -204,37 +238,36 @@ struct Index {
 
   @Builder
   private directStartToggle() {
-    Row() {
-      Row({ space: 8 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          if (this.directStart) {
-            Text('✓').fontSize(14).fontWeight(FontWeight.Bolder).fontColor('#0B1118')
-          }
+    Row({ space: 6 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.directStart) {
+          Text('✓').fontSize(13).fontWeight(FontWeight.Bolder).fontColor('#0B1118')
         }
-        .width(20).height(20).borderRadius(6)
-        .backgroundColor(this.directStart ? GameProfile.accent : alpha(Ui.card2, 0.9))
-        .border({ width: 1, color: this.directStart ? GameProfile.accent : alpha(Ui.text3, 0.7) })
-        Text('直接进入游戏').fontSize(13).fontWeight(FontWeight.Medium)
-          .fontColor(this.directStart ? Ui.text : Ui.text2)
       }
-      .padding({ left: 10, right: 12, top: 6, bottom: 6 })
-      .borderRadius(12)
-      .backgroundColor(alpha(Ui.card, 0.82))
-      .border({ width: 1, color: Ui.line })
-      .onClick(() => { this.toggleDirectStart(); })
+      .width(18).height(18).borderRadius(5)
+      .backgroundColor(this.directStart ? GameProfile.accent : alpha(Ui.card2, 0.9))
+      .border({ width: 1, color: this.directStart ? GameProfile.accent : alpha(Ui.text3, 0.7) })
+      Text('下次直接进入').fontSize(12).fontWeight(FontWeight.Medium)
+        .fontColor(this.directStart ? Ui.text : Ui.text2)
     }
-    .width('100%')
-    .justifyContent(FlexAlign.End)
-    .margin({ bottom: 8 })
+    .padding({ left: 8, right: 10, top: 4, bottom: 4 })
+    .borderRadius(10)
+    .backgroundColor(alpha(Ui.card, 0.94))
+    .border({ width: 1, color: this.directStart ? alpha(GameProfile.accent, 0.8) : Ui.line })
+    .offset({ x: -10, y: -14 })
+    .onClick(() => { this.toggleDirectStart(); })
   }
 
   @Builder
   private startButton() {
-    Stack() {
-      Column().width('100%').height(62).borderRadius({ topLeft: 22, bottomRight: 22, topRight: 6, bottomLeft: 6 })
-        .backgroundColor(GameProfile.accent).opacity(this.glow).blur(18)
-      GameButton({ label: '开始游戏', badgeName: 'play', primary: true, big: true, fill: true,
-        onTap: () => { this.askStart(); } })
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Stack() {
+        Column().width('100%').height(62).borderRadius({ topLeft: 22, bottomRight: 22, topRight: 6, bottomLeft: 6 })
+          .backgroundColor(GameProfile.accent).opacity(this.glow).blur(18)
+        GameButton({ label: '开始游戏', badgeName: 'play', primary: true, big: true, fill: true,
+          onTap: () => { this.askStart(); } })
+      }.width('100%')
+      this.directStartToggle()
     }.width('100%')
   }
 
@@ -274,7 +307,8 @@ struct Index {
       } else if (this.tab === 'about') {
         AboutPanel()
       } else {
-        SettingsPanel({ settings: $settings, gameVersion: runtimeGameVersion(), applyLabel: '',
+        SettingsPanel({ settings: $settings, gameVersion: runtimeGameVersion(),
+          focusGroup: this.focusGroup, focusTick: this.focusTick,
           onChanged: () => { this.saveSettings(); } })
       }
     }
@@ -300,7 +334,6 @@ struct Index {
           if (this.message.length > 0) {
             Text(this.message).fontSize(12).fontColor(Ui.bad)
           }
-          this.directStartToggle()
           this.startButton()
           this.tabBar()
         }.width('40%').height('100%')

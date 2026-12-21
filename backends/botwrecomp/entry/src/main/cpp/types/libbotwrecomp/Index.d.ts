@@ -6,6 +6,14 @@ export const codecCaps: () => string;
 export const setEnv: (key: string, value: string) => string;
 // Sets the runtime data root (filesDir) and disables the upstream start screen; returns a status line.
 export const start: (filesDir: string) => string;
+// The panel's fastest refresh rate, from ArkTS display.supportedRefreshRates (120 on this phone); framepace uses it.
+export const setDisplayMaxHz: (hz: number) => boolean;
+// Applies runtime video/render/audio settings from the saved ini files without restarting the game.
+export const hotApplySettings: (filesDir: string) => string;
+// Arms the runtime frame-time sampler for the in-game load test (10..300 s, 3 s warm-up discarded).
+// Returns false when the runtime is not running (e.g. on the launcher page).
+export const startLoadTest: (seconds: number) => boolean;
+export const loadTestRunning: () => boolean;
 export const isStarted: () => boolean;
 // The game version this runtime targets: '1.9.0'.
 export const gameVersion: () => string;
@@ -46,3 +54,53 @@ export interface TextRequest {
 }
 export const onTextInput: (callback: (request: TextRequest) => void) => boolean;
 export const textInputDone: (serial: number, text: string | null) => boolean;
+// Built-in 1.9.0 cheats (runtime/cheats.h + coop_cheats.inc); toggles are runtime-only (off each start).
+export interface CheatItem {
+  id: number;
+  name: string;
+  help: string;
+  section: string;
+  available: boolean;
+  on: boolean;
+}
+export interface CheatListResult {
+  available: boolean;
+  cheats: CheatItem[];
+}
+export const cheatList: () => CheatListResult;
+export const cheatSet: (id: number, on: boolean) => boolean;
+// Direct modifiers (SavageWindRecomp-style): item catalog built from the game's own files, queued actions run on the
+// game thread. cheatAction what: 1 set rupees (arg 0..999999), 2 max hearts (1..30), 3 hour (0..23), 4 weather
+// (0..8, -1 natural), 5 blood moon.
+export interface CheatCatalogItem {
+  actor: string;
+  name: string;
+  cat: number;  // 0 weapon, 1 bow, 2 shield, 3 armour, 4 material, 5 arrow
+}
+export interface CheatCatalogResult {
+  ready: boolean;
+  items: CheatCatalogItem[];
+}
+export const cheatCatalog: () => CheatCatalogResult;
+export const cheatAction: (what: number, arg: number) => boolean;
+export const cheatGive: (actor: string, count: number) => boolean;
+// Atmosphere cheat file support (runtime/cheatvm.h): <data root>/cheats/<buildId>.txt.
+export interface CheatVmEntry {
+  index: number;
+  name: string;
+  usable: boolean;
+  why: string;
+  on: boolean;
+}
+export interface CheatVmStatusResult {
+  loaded: boolean;
+  file: string;
+  folder: string;
+  buildId: string;
+  movedFrom: string;
+  count: number;
+  entries: CheatVmEntry[];
+}
+export const cheatVmStatus: () => CheatVmStatusResult;
+export const cheatVmSet: (index: number, on: boolean) => boolean;
+export const cheatVmReload: () => boolean;

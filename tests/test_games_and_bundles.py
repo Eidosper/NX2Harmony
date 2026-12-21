@@ -39,7 +39,7 @@ class GamesTable(TempSettings):
     def test_three_games_with_their_slugs_backends_and_statuses(self):
         rows = {r["slug"]: r for r in config.games()}
         self.assertEqual(set(rows), {"totk", "za", "oot", "botw"})
-        expect = {"totk": ("0100F2C0115B6000", "totk_v143", "1.4.3", "已验证"),
+        expect = {"totk": ("0100F2C0115B6000", "totkrecomp", "1.4.3", "已验证"),
                   "za": ("0100F43008C44000", "za_202", "2.0.2", "优化中"),
                   "oot": ("0400486024DEC000", "oot_v131072", "v131072", "优化中"),
                   "botw": ("01007EF00011E000", "botwrecomp", "1.9.0", "优化中")}

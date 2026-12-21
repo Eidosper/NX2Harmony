@@ -8,7 +8,7 @@ import sdl from 'libSDL3.so';
 import botw from 'libbotwrecomp.so';
 import { StartCrashDiagnostics, CollectCrashDiagnostics } from '../diagnostics/CrashDiagnostics';
 import { BotwSettings } from '../components/Settings/SettingsModel';
-import { screenLongSide, screenShortSide } from '../common/Device';
+import { screenLongSide, screenShortSide, screenMaxRefreshHz, logDisplayRefresh, logDisplayHdr } from '../common/Device';
 
 // The app opens on the launcher (pages/Index; SDL3's OHOS startup loads that page itself), unless a launch parameter
 // asks for the game page directly:
@@ -63,6 +63,9 @@ export default class EntryAbility extends UIAbility {
       hilog.error(0x4D47, 'NGGame', 'provideArkTSObjects failed: %{public}s', String(e));
     }
     const filesDir = this.context.filesDir;
+    botw.setDisplayMaxHz(screenMaxRefreshHz());
+    logDisplayRefresh('entry-onCreate');
+    logDisplayHdr('entry-onCreate');
     botw.start(filesDir);
     this.firstEnv();
     this.setView(want);

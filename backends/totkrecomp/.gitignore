@@ -9,6 +9,17 @@
 /work/
 /inputs/
 /ohos/
+
+# HAP 壳的生成物（ohpm install / hvigor / signing.apply 临时写入）
+/build-profile.json5
+/oh-package-lock.json5
+/oh_modules/
+/.hvigor/
+/entry/build/
+/entry/libs/
+/entry/oh_modules/
+/entry/oh-package-lock.json5
+
 *.hap
 *.app
 *.zip

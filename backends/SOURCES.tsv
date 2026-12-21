@@ -5,6 +5,7 @@
 # (totk-android also in each backend's native-harmonyos/UPSTREAM_PIN; botwrecomp has its own UPSTREAM_PIN)
 folder	backend	origin	revision	imported	patch
 botwrecomp	botwrecomp	https://github.com/mamcjr/BOTWRecompAndroid	96db1410d74f4b2245b047468c3db985a90182d5	2026-12-21	-
+totkrecomp	totkrecomp	https://github.com/mamcjr/TOTKDroid	974d9c960ec5a125ecd8fac8016ac7ef8fb18e3f	2026-12-21	-
 LZA	za_202	LZA working folder (unpublished)	snapshot-af0118501f115c11	2026-11-18	patches/LZA.patch
 BOTW	botw_v1114112	BOTW working folder (unpublished)	snapshot-f842371bdeb44ea1	2026-12-03	-
 NativeGames-harmonyos	totk_v143	NativeGames-harmonyos (git project)	6960ae7a0d9c531e19c61b2a85d5bd9ec78f615c	2026-11-18	patches/NativeGames-harmonyos.patch

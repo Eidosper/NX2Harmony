@@ -213,6 +213,9 @@ static uint64_t next_thread_id = 0x50;
 // thread the same way.
 volatile int g_rt_unwind;
 static KThread *g_threads;  // every thread of this boot (g_klock)
+#if defined(__OHOS__)
+static KThread *g_main_guest_thread;  // the guest's core-0/main host thread (ohos_soc.c affinity role)
+#endif
 
 void rt_unwind_point(void) {
     if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
@@ -644,6 +647,12 @@ static void *thread_main(void *arg) {
     t_cur = t;
 #if defined(__ANDROID__) || defined(__OHOS__)
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
+#if defined(__OHOS__)
+    {
+        extern void ohos_affinity_on_guest_thread(int is_main) __attribute__((weak));
+        if (ohos_affinity_on_guest_thread) ohos_affinity_on_guest_thread(t == g_main_guest_thread ? 1 : 0);
+    }
+#endif
 #endif
     crash_handler_install();
     rt_set_fpcr(0);
@@ -731,6 +740,9 @@ KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio
     uint64_t stack = STACK_BASE + STACK_SIZE - ((stack_size + 0xFFFF) & ~0xFFFFull);
     region_add(stack, stack_size, 0xB, 3);
     KThread *t = thread_new(entry, 0, stack + stack_size, prio, 0);
+#if defined(__OHOS__)
+    if (!g_main_guest_thread) g_main_guest_thread = t;
+#endif
     t->handle = kernel_new_handle(&t->obj);
     return t;
 }
@@ -1612,6 +1624,9 @@ void kernel_reset(void) {
     heap_size = 0;
     tls_next = TLS_BASE;
     next_thread_id = 0x50;
+#if defined(__OHOS__)
+    g_main_guest_thread = NULL;
+#endif
     g_rt_unwind = 0;
     pthread_mutex_unlock(&g_klock);
 }

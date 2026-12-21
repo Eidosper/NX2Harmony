@@ -1,0 +1,8 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "totkrecomp",
+  "version": "0.1.0",
+  "description": "NX2Harmony totkrecomp backend (Tears of the Kingdom 1.4.3 on HarmonyOS)",
+  "dependencies": {},
+  "devDependencies": {}
+}

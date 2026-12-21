@@ -1,0 +1,12 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "totkrecomp backend for NX2Harmony: launcher, settings, game page (SDL3 XComponent).",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libtotkrecomp.so": "file:./src/main/cpp/types/libtotkrecomp",
+    "libSDL3.so": "file:./src/main/cpp/types/libSDL3"
+  }
+}

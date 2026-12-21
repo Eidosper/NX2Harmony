@@ -112,6 +112,10 @@ napi_value SetEnv(napi_env env, napi_callback_info info) {
     char key[128] = {0}, val[1024] = {0};
     if (argc < 2 || !ArgString(env, args[0], key, sizeof key) || !ArgString(env, args[1], val, sizeof val))
         return MakeString(env, "bad args");
+    if (val[0] == '\0') {  // empty value removes the variable (so getenv()-based feature flags are really off)
+        int r = unsetenv(key);
+        return MakeString(env, r == 0 ? "ok" : "unsetenv failed");
+    }
     int r = setenv(key, val, 1);
     return MakeString(env, r == 0 ? "ok" : "setenv failed");
 }
@@ -127,16 +131,75 @@ napi_value Start(napi_env env, napi_callback_info info) {
         // its native 1280x720 mode, while docked keeps its native 1600x900 mode.
         char iniPath[900] = {0};
         char consoleMode[32] = {0};
+        char frameRate[32] = {0};
         std::snprintf(iniPath, sizeof iniPath, "%s/botwrecomp_launcher.ini", files);
         ReadIniValue(iniPath, "console_mode", consoleMode, sizeof consoleMode);
         if (consoleMode[0] != '\0') setenv("LARECOMP_HANDHELD", std::strcmp(consoleMode, "handheld") == 0 ? "1" : "0", 1);
+        // SDL's OHOS XComponent surface asks ArkUI for this frame-rate range (60/120 Hz display mode).
+        ReadIniValue(iniPath, "frame_rate", frameRate, sizeof frameRate);
+        if (frameRate[0] != '\0') setenv("BOTWRECOMP_EXPECTED_FPS", frameRate, 1);
     }
     setenv("LARECOMP_NO_LAUNCHER", "1", 1);
     return MakeString(env, "started (SDL3 runtime; libmain.so loads with the XComponent surface)");
 }
 
+// Screen capabilities read by ArkTS from @ohos.display (display.getDefaultDisplaySync().supportedRefreshRates):
+// the runtime's framepace asks for the fastest rate the panel offers when deciding whether 120 fps is possible.
+napi_value SetDisplayMaxHz(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    int32_t hz = 0;
+    if (argc >= 1) napi_get_value_int32(env, arg, &hz);
+    if (hz > 0 && hz <= 1000) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%d", (int)hz);
+        setenv("BOTWRECOMP_DISPLAY_MAX_HZ", buf, 1);
+    }
+    return BoolVal(env, hz > 0);
+}
+
 napi_value IsStarted(napi_env env, napi_callback_info) { return BoolVal(env, RuntimeHandle() != nullptr); }
 napi_value GameVersion(napi_env env, napi_callback_info) { return MakeString(env, "1.9.0"); }
+
+// In-game settings applied without restarting: ArkTS has already saved the ini files; update the frame-rate env
+// (SDL XComponent's expected rate) and ask the running runtime to hot-apply the rest (overlay/runtime/hotapply.c).
+napi_value HotApplySettings(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    char files[768] = {0};
+    if (argc >= 1 && ArgString(env, arg, files, sizeof files) && files[0]) {
+        char iniPath[900] = {0}, frameRate[32] = {0};
+        std::snprintf(iniPath, sizeof iniPath, "%s/botwrecomp_launcher.ini", files);
+        ReadIniValue(iniPath, "frame_rate", frameRate, sizeof frameRate);
+        if (frameRate[0] != '\0') setenv("BOTWRECOMP_EXPECTED_FPS", frameRate, 1);
+    }
+    using Fn = int (*)(void);
+    Fn fn = RuntimeSym<Fn>("ohos_hot_apply_settings");
+    if (!fn) return MakeString(env, "runtime not running");
+    char out[64];
+    std::snprintf(out, sizeof out, "applied %d", fn());
+    return MakeString(env, out);
+}
+
+napi_value StartLoadTest(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    int32_t seconds = 60;
+    if (argc >= 1) napi_get_value_int32(env, arg, &seconds);
+    using Fn = int (*)(int);
+    Fn fn = RuntimeSym<Fn>("ohos_loadtest_start");
+    if (!fn) return BoolVal(env, false);
+    return BoolVal(env, fn(seconds) != 0);
+}
+
+napi_value LoadTestRunning(napi_env env, napi_callback_info) {
+    using Fn = int (*)(void);
+    Fn fn = RuntimeSym<Fn>("ohos_loadtest_running");
+    return BoolVal(env, fn && fn() != 0);
+}
 
 napi_value GetTouchEpoch(napi_env env, napi_callback_info) {
     using Fn = unsigned (*)(void);
@@ -274,6 +337,196 @@ napi_value SetForeground(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
     return MakeString(env, "");
 }
+
+// ---- Cheats: built-in 1.9.0 cheats (runtime/cheats.h, coop_cheats.inc) and Atmosphere cheat files
+// (runtime/cheatvm.h). Both live in the runtime and run on the game's own thread; this bridge only lists/toggles.
+struct CheatInfoC { const char *name; const char *help; const char *section; };
+
+napi_value CheatList(napi_env env, napi_callback_info) {
+    using AnyFn = bool (*)(void);
+    using InfoFn = const CheatInfoC *(*)(int);
+    using AvailFn = bool (*)(int);
+    using OnFn = bool (*)(int);
+    AnyFn any = RuntimeSym<AnyFn>("rt_cheats_available");
+    InfoFn info = RuntimeSym<InfoFn>("rt_cheat_info");
+    AvailFn avail = RuntimeSym<AvailFn>("rt_cheat_available");
+    OnFn on = RuntimeSym<OnFn>("rt_cheat_on");
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    napi_value arr = nullptr;
+    int n = 0;
+    if (info) {
+        for (int i = 0; i < 32; i++) {
+            const CheatInfoC *ci = info(i);
+            if (!ci || !ci->name) break;
+            n++;
+        }
+    }
+    napi_create_array_with_length(env, (size_t)n, &arr);
+    for (int i = 0; i < n; i++) {
+        const CheatInfoC *ci = info(i);
+        napi_value it = nullptr;
+        napi_create_object(env, &it);
+        napi_set_named_property(env, it, "id", Num(env, i));
+        napi_set_named_property(env, it, "name", MakeString(env, ci && ci->name ? ci->name : ""));
+        napi_set_named_property(env, it, "help", MakeString(env, ci && ci->help ? ci->help : ""));
+        napi_set_named_property(env, it, "section", MakeString(env, ci && ci->section ? ci->section : ""));
+        napi_set_named_property(env, it, "available", BoolVal(env, avail && avail(i)));
+        napi_set_named_property(env, it, "on", BoolVal(env, on && on(i)));
+        napi_set_element(env, arr, (uint32_t)i, it);
+    }
+    napi_set_named_property(env, obj, "available", BoolVal(env, any && any()));
+    napi_set_named_property(env, obj, "cheats", arr);
+    return obj;
+}
+
+napi_value CheatSet(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value a[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 2) return BoolVal(env, false);
+    int32_t id = 0; bool on = false;
+    napi_get_value_int32(env, a[0], &id);
+    napi_get_value_bool(env, a[1], &on);
+    using SetFn = void (*)(int, bool);
+    using OnFn = bool (*)(int);
+    SetFn fn = RuntimeSym<SetFn>("rt_cheat_set");
+    OnFn get = RuntimeSym<OnFn>("rt_cheat_on");
+    if (!fn) return BoolVal(env, false);
+    fn(id, on);
+    return BoolVal(env, get ? get(id) : false);
+}
+
+// SavageWindRecomp-style direct modifiers: item catalog (from the game's own ActorInfo/message files) and queued
+// actions (set rupees / hearts / time / weather, blood moon, give item). The runtime handles them on the game thread.
+napi_value CheatCatalog(napi_env env, napi_callback_info) {
+    using ReadyFn = bool (*)(void);
+    using CountFn = int (*)(void);
+    using StrFn = const char *(*)(int);
+    using CatFn = int (*)(int);
+    ReadyFn ready = RuntimeSym<ReadyFn>("rt_cheat_items_ready");
+    CountFn count = RuntimeSym<CountFn>("rt_cheat_items_count");
+    StrFn actor = RuntimeSym<StrFn>("rt_cheat_item_actor");
+    StrFn name = RuntimeSym<StrFn>("rt_cheat_item_name");
+    CatFn cat = RuntimeSym<CatFn>("rt_cheat_item_cat");
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    bool isReady = ready && ready();
+    int n = isReady && count ? count() : 0;
+    if (n < 0) n = 0;
+    if (n > 2048) n = 2048;
+    napi_value arr = nullptr;
+    napi_create_array_with_length(env, (size_t)n, &arr);
+    for (int i = 0; i < n; i++) {
+        napi_value it = nullptr;
+        napi_create_object(env, &it);
+        napi_set_named_property(env, it, "actor", MakeString(env, actor ? actor(i) : ""));
+        napi_set_named_property(env, it, "name", MakeString(env, name ? name(i) : ""));
+        napi_set_named_property(env, it, "cat", Num(env, cat ? cat(i) : -1));
+        napi_set_element(env, arr, (uint32_t)i, it);
+    }
+    napi_set_named_property(env, obj, "ready", BoolVal(env, isReady));
+    napi_set_named_property(env, obj, "items", arr);
+    return obj;
+}
+
+napi_value CheatAction(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value a[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 2) return BoolVal(env, false);
+    int32_t what = 0, arg = 0;
+    napi_get_value_int32(env, a[0], &what);
+    napi_get_value_int32(env, a[1], &arg);
+    using Fn = int (*)(int, int);
+    Fn fn = RuntimeSym<Fn>("rt_cheat_action");
+    return BoolVal(env, fn && fn(what, arg));
+}
+
+napi_value CheatGive(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value a[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 2) return BoolVal(env, false);
+    char actor[64] = {0};
+    if (!ArgString(env, a[0], actor, sizeof actor)) return BoolVal(env, false);
+    int32_t count = 1;
+    napi_get_value_int32(env, a[1], &count);
+    using Fn = int (*)(const char *, int);
+    Fn fn = RuntimeSym<Fn>("rt_cheat_give");
+    return BoolVal(env, fn && fn(actor, count));
+}
+
+napi_value CheatVmStatus(napi_env env, napi_callback_info) {
+    using LoadedFn = bool (*)(void);
+    using CountFn = int (*)(void);
+    using NameFn = const char *(*)(int);
+    using OnFn = bool (*)(int);
+    using UsableFn = bool (*)(int, const char **);
+    using StrFn = const char *(*)(void);
+    LoadedFn loaded = RuntimeSym<LoadedFn>("cheatvm_loaded");
+    CountFn count = RuntimeSym<CountFn>("cheatvm_count");
+    NameFn name = RuntimeSym<NameFn>("cheatvm_name");
+    OnFn on = RuntimeSym<OnFn>("cheatvm_on");
+    UsableFn usable = RuntimeSym<UsableFn>("cheatvm_usable");
+    StrFn file = RuntimeSym<StrFn>("cheatvm_file");
+    StrFn folder = RuntimeSym<StrFn>("cheatvm_folder");
+    StrFn bid = RuntimeSym<StrFn>("cheatvm_build_id");
+    StrFn moved = RuntimeSym<StrFn>("cheatvm_moved_from");
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    bool isLoaded = loaded && loaded();
+    int n = (isLoaded && count) ? count() : 0;
+    if (n < 0) n = 0;
+    if (n > 256) n = 256;
+    napi_set_named_property(env, obj, "loaded", BoolVal(env, isLoaded));
+    napi_set_named_property(env, obj, "file", MakeString(env, file && file() ? file() : ""));
+    napi_set_named_property(env, obj, "folder", MakeString(env, folder && folder() ? folder() : ""));
+    napi_set_named_property(env, obj, "buildId", MakeString(env, bid && bid() ? bid() : ""));
+    napi_set_named_property(env, obj, "movedFrom", MakeString(env, moved && moved() ? moved() : ""));
+    napi_set_named_property(env, obj, "count", Num(env, n));
+    napi_value arr = nullptr;
+    napi_create_array_with_length(env, (size_t)n, &arr);
+    for (int i = 0; i < n; i++) {
+        napi_value it = nullptr;
+        napi_create_object(env, &it);
+        const char *why = "";
+        bool ok = usable ? usable(i, &why) : false;
+        napi_set_named_property(env, it, "index", Num(env, i));
+        napi_set_named_property(env, it, "name", MakeString(env, name && name(i) ? name(i) : ""));
+        napi_set_named_property(env, it, "usable", BoolVal(env, ok));
+        napi_set_named_property(env, it, "why", MakeString(env, why ? why : ""));
+        napi_set_named_property(env, it, "on", BoolVal(env, on && on(i)));
+        napi_set_element(env, arr, (uint32_t)i, it);
+    }
+    napi_set_named_property(env, obj, "entries", arr);
+    return obj;
+}
+
+napi_value CheatVmSet(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value a[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, a, nullptr, nullptr);
+    if (argc < 2) return BoolVal(env, false);
+    int32_t index = 0; bool on = false;
+    napi_get_value_int32(env, a[0], &index);
+    napi_get_value_bool(env, a[1], &on);
+    using SetFn = void (*)(int, bool);
+    using OnFn = bool (*)(int);
+    SetFn fn = RuntimeSym<SetFn>("cheatvm_set");
+    OnFn get = RuntimeSym<OnFn>("cheatvm_on");
+    if (!fn) return BoolVal(env, false);
+    fn(index, on);
+    return BoolVal(env, get ? get(index) : false);
+}
+
+napi_value CheatVmReload(napi_env env, napi_callback_info) {
+    using ReloadFn = void (*)(void);
+    ReloadFn fn = RuntimeSym<ReloadFn>("cheatvm_reload");
+    if (!fn) return BoolVal(env, false);
+    fn();
+    return BoolVal(env, true);
+}
 napi_value OnTextInput(napi_env env, napi_callback_info) { return BoolVal(env, false); }
 napi_value TextInputDone(napi_env env, napi_callback_info) { return BoolVal(env, false); }
 
@@ -287,6 +540,10 @@ napi_value Init(napi_env env, napi_value exports) {
         {"codecCaps", nullptr, CodecCaps, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setEnv", nullptr, SetEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setDisplayMaxHz", nullptr, SetDisplayMaxHz, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"hotApplySettings", nullptr, HotApplySettings, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startLoadTest", nullptr, StartLoadTest, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"loadTestRunning", nullptr, LoadTestRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"isStarted", nullptr, IsStarted, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"gameVersion", nullptr, GameVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getTouchInputEpoch", nullptr, GetTouchEpoch, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -301,6 +558,14 @@ napi_value Init(napi_env env, napi_value exports) {
         {"setForeground", nullptr, SetForeground, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onTextInput", nullptr, OnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"textInputDone", nullptr, TextInputDone, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatList", nullptr, CheatList, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatSet", nullptr, CheatSet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatCatalog", nullptr, CheatCatalog, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatAction", nullptr, CheatAction, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatGive", nullptr, CheatGive, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatVmStatus", nullptr, CheatVmStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatVmSet", nullptr, CheatVmSet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cheatVmReload", nullptr, CheatVmReload, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof desc / sizeof *desc, desc);
     return exports;

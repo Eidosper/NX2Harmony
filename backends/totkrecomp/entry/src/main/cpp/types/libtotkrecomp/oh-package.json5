@@ -1,0 +1,6 @@
+{
+  "name": "libtotkrecomp.so",
+  "types": "./Index.d.ts",
+  "version": "0.1.0",
+  "description": "totkrecomp native bridge: data-root env setup and safe ArkTS-facing runtime hooks"
+}

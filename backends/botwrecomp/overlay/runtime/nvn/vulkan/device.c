@@ -1454,9 +1454,27 @@ static int swap_lines(int screen_h) {
     return lines > 0 && lines < screen_h ? lines : 0;
 }
 static void swap_size(int *w, int *h) {
-    int th = swap_lines(*h);
-    if (th <= 0 || th >= *h || !swap_b_now()) return;
-    *w = (int)((int64_t)*w * th / *h) & ~1;
+    const int full_w = *w, full_h = *h;
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
+    int th;
+    if (env > 0) {
+        th = env;  // test override: swapchain's full window height (as before)
+    } else {
+        if (!g_settings.out_display || !swap_b_now()) return;
+        // The launcher's OHOS output sizes are 16:9 picture lines, not the full 10:7 window height. Return the same
+        // automatic line count as output_scale(), then convert it to the swapchain's full-window height so the
+        // compositor's upscale contains exactly that many content lines (e.g. 900p content -> 1600x1122 on 10:7).
+        int content = oh_output_swap_content_lines(full_w, full_h);
+        if (content <= 0) content = swap_lines(full_h);
+        if (content <= 0) return;
+        double ratio = fmin(1.0, (double)full_w / (double)full_h * 9.0 / 16.0);
+        if (ratio <= 0.0) return;
+        th = (int)((double)content / ratio + 0.5);
+        th = (th + 1) & ~1;
+    }
+    if (th <= 0 || th >= full_h) return;
+    *w = (int)((int64_t)full_w * th / full_h) & ~1;
     *h = th;
 }
 
@@ -3157,6 +3175,9 @@ bool vk_driver_is_mali(void) {
     }
     return cur >= 0 ? cur > 0 : g_vk.props.vendorID == 0x13B5;
 }
+
+// Huawei Maleoon (vendor 0x19e5) is not ARM Mali even when its driver reports ARM's driver-id (see above).
+bool vk_driver_is_maleoon(void) { return g_vk.props.vendorID == 0x19e5; }
 
 // Texture slots queued for the render thread (objects.c SlotReg): every device, low-RAM and Mali first, then the rest.
 bool vk_slot_async_default(void) { return true; }

@@ -9,8 +9,9 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { loadXegStats, xegSpatialReady, xegFrameGenReady, xegRayTracingReady } from '../../diagnostics/XegStats';
 
-// Phones (including foldables such as the 3K+ tri-fold) only offer the meaningful output choices: full-screen
-// native fit, 1/2 native, and 4K under 画质预览. Fixed 540p–2K output scales stay available on HarmonyOS PC/2-in-1.
+// Phones (including foldables such as the 3K+ tri-fold) only offer the meaningful output choices: full-screen auto
+// (composed at up to 1080p and scaled to fit by the present pass), 1/2 native, and 4K under 画质预览. Fixed 540p–2K
+// output scales stay available on HarmonyOS PC/2-in-1.
 export function isPhoneDevice(): boolean {
   try {
     return deviceInfo.deviceType === 'phone';
@@ -120,12 +121,12 @@ export const OPTIONS: SettingOption[] = [
     [new Choice('off', '关（锁定最高分辨率）'), new Choice('on', '开（最高值的 50%–100% 自动升降）')],
     '关：锁定上方「渲染最高分辨率」不动；开：以所选最高分辨率为上限，按帧时间与 GPU 负载在 50%–100% 间自动升降（如 2K 上限时在 720p–1440p 间变化）'),
   new SettingOption('output', '性能', '输出分辨率', 'auto',
-    [new Choice('auto', '全屏（贴合屏幕原生分辨率）'), new Choice('half', '1/2 本机（半分辨率）'),
+    [new Choice('auto', '全屏（自动：跟随最高渲染分辨率）'), new Choice('half', '1/2 本机（半分辨率）'),
       new Choice('2160', '4K（3840×2160，仅画质预览）'),
       new Choice('1440', '2K（2560×1440，仅 PC）'), new Choice('1080', '1080p（1920×1080，仅 PC）'),
       new Choice('900', '900p（1600×900，仅 PC）'), new Choice('720', '720p（1280×720，仅 PC）'),
       new Choice('540', '540p（960×540，仅 PC）')],
-    '最终上屏图像（场景 + HUD）的大小。手机/折叠屏只保留三个有意义的选项：全屏（按 16:9 贴合窗口原生像素输出，不再封顶 2K，3K/3K+ 屏就按屏幕实际分辨率出图）、1/2 本机（半分辨率）、4K（仅画质预览）；固定 540p–2K 窗口档位仅鸿蒙 PC/2-in-1 显示。3D 场景的渲染分辨率在「最高分辨率」里单独设置，与本项独立'),
+    '最终上屏图像（场景 + HUD）的大小。自动档以「渲染最高分辨率」作为最终合成上限并封顶 1080p（例如最高 720p→720p、900p→900p、1080p 及以上→1080p；1/2 本机按实际半分辨率），再由上屏 pass 贴合窗口/屏幕放大；动态分辨率下降时合成与 HUD 保持在最高分辨率，不随动态抖动，也不会在 3K 三折叠上以原生 1791 行跑 FXAA/超分/调色等全屏 pass；手机/折叠屏只保留三个有意义的选项：全屏自动（跟随最高渲染分辨率）、1/2 本机（半分辨率）、4K（仅画质预览）；固定 540p–2K 窗口档位仅鸿蒙 PC/2-in-1 显示。3D 场景的渲染分辨率在「最高分辨率」里单独设置，与本项独立'),
   new SettingOption('core_turns', '性能', '核心轮转调度（实验）', 'off',
     [new Choice('on', '开'), new Choice('off', '关')],
     '模拟器核心 0–2 线程轮流执行的实验开关；默认关闭，开启会显著拖慢读档与场景加载，仅用于排查帧调度'),
@@ -383,13 +384,13 @@ export class Preset {
 
 const PRESET_KEYS: string[] = ['frame_rate', 'resolution', 'dynamic_res', 'output', 'upscaler', 'antialias', 'shadows', 'aspect'];
 export const PRESETS: Preset[] = [
-  new Preset('流畅', '30 fps · 720p 渲染 · SGSR 1 · FXAA · 原生全屏输出', PRESET_KEYS,
+  new Preset('流畅', '30 fps · 720p 渲染 · SGSR 1 · FXAA · 全屏自动输出', PRESET_KEYS,
     ['30', '720', 'off', 'auto', 'sgsr1', 'fxaa', 'off', 'original']),
-  new Preset('均衡', '30 fps · 900p 固定 · SGSR 1 · SMAA · 原生全屏输出', PRESET_KEYS,
+  new Preset('均衡', '30 fps · 900p 固定 · SGSR 1 · SMAA · 全屏自动输出', PRESET_KEYS,
     ['30', '900', 'off', 'auto', 'sgsr1', 'smaa', 'on', 'original']),
-  new Preset('画质', '30 fps · 2K（1440p）渲染 · FSR 1 · SMAA · 原生全屏输出', PRESET_KEYS,
+  new Preset('画质', '30 fps · 2K（1440p）渲染 · FSR 1 · SMAA · 全屏自动输出', PRESET_KEYS,
     ['30', '1440', 'off', 'auto', 'fsr1', 'smaa', 'on', 'original']),
-  new Preset('高帧率', '120 fps 目标 · 动态最高 2K（1440p）渲染 · SGSR 1 · 原生全屏输出', PRESET_KEYS,
+  new Preset('高帧率', '120 fps 目标 · 动态最高 2K（1440p）渲染 · SGSR 1 · 全屏自动输出', PRESET_KEYS,
     ['120', '1440', 'on', 'auto', 'sgsr1', 'fxaa', 'off', 'original']),
 ];
 
@@ -402,6 +403,8 @@ export class BotwSettings {
     const s = new BotwSettings();
     for (const o of OPTIONS) s.values.set(o.key, o.fallback);
     s.values.set('quality_preview', 'off');
+    s.values.set('output_scaling', 'gpu');   // gpu (present pass) / display (swapchain smaller, OS compositor scales)
+    s.values.set('driver_env', '');          // optional runtime LARECOMP_* overrides for A/B diagnostics
     s.values.set('direct_start', 'auto');   // auto: unchecked on first launch / debug mode, checked from second launch
     s.values.set('launch_count', '0');
     s.values.set('pad_layout_custom', '');  // mask:x:y;... positions saved by the in-game pad layout editor
@@ -432,6 +435,10 @@ export class BotwSettings {
         if (direct === 'auto' || direct === 'on' || direct === 'off') s.values.set('direct_start', direct);
         const qp = stored['quality_preview'];
         if (qp === 'on' || qp === 'off') s.values.set('quality_preview', qp);
+        const osc = stored['output_scaling'];
+        if (osc === 'display' || osc === 'gpu') s.values.set('output_scaling', osc);
+        const de = stored['driver_env'];
+        if (typeof de === 'string' && de.length <= 512) s.values.set('driver_env', de);
         const qpBackup = stored[QP_BACKUP_KEY];
         if (typeof qpBackup === 'string' && qpBackup.length > 0 && qpBackup.length <= 4096) {
           s.values.set(QP_BACKUP_KEY, qpBackup);
@@ -583,6 +590,8 @@ export class BotwSettings {
     // output_scale.c (overlay) reads render_max_height / resolution_dynamic / output_height from the launcher ini.
     // Keep the upstream runtime keys in their own supported vocabulary so other consumers stay happy.
     const out = this.get('output');
+    // Auto stays upstream Auto: the OHOS output_scale path and display-scaled swapchain both follow the launcher's
+    // render_max_height ("跟随渲染最高分辨率", capped to 1080 lines). 1440/2160/half are sized by the same path.
     const outRuntime = out === 'auto' || out === '1440' || out === '2160' || out === 'half' ? 'auto' : out;
     return [
       'frame_rate = ' + this.get('frame_rate'),
@@ -590,6 +599,8 @@ export class BotwSettings {
       'log_file = ' + this.yn('debug_mode'),
       'resolution = 1',
       'output = ' + outRuntime,
+      'output_scaling = ' + (this.get('output_scaling') === 'display' ? 'display' : 'gpu'),
+      'driver_env = ' + this.get('driver_env'),
       'upscaler = ' + up,
       'sharpness = ' + (Number(this.get('sharpness')) / 100).toFixed(2),
       'antialias = ' + this.get('antialias'),

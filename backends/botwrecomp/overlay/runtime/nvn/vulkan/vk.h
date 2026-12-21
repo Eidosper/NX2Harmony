@@ -207,6 +207,7 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 #if defined(__ANDROID__) || defined(__OHOS__)
 bool vk_driver_is_mali(void);
+bool vk_driver_is_maleoon(void);  // Huawei vendor 0x19e5 (independent of ARM's Mali driver-id)
 
 // The game's 16-bit depth (NVN D16, format 0x32) kept as D32 or X8_D24 (textures.c depth16): 4 bytes a texel here, 2 in
 // the game's memory - converted on the way in and out (uploads, copies to and from buffers)

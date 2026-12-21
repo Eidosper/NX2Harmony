@@ -120,7 +120,7 @@ static void oh_res_load(void) {
     g_oh_preview = preview;
     g_oh_ssaa = ssaa;
     g_oh_valid = 1;
-    char max_s[24], out_s[24];
+    char max_s[48], out_s[48];
     if (g_oh_max_h == -1) snprintf(max_s, sizeof max_s, "1/2 native");
     else if (g_oh_max_h == 2160) snprintf(max_s, sizeof max_s, "4K 2160p");
     else snprintf(max_s, sizeof max_s, "%dp", g_oh_max_h);
@@ -128,9 +128,30 @@ static void oh_res_load(void) {
     else if (g_oh_out_h == 1440) snprintf(out_s, sizeof out_s, "2K 1440p");
     else if (g_oh_out_h == 2160) snprintf(out_s, sizeof out_s, "4K 2160p");
     else if (g_oh_out_h > 0) snprintf(out_s, sizeof out_s, "%dp capped", g_oh_out_h);
-    else snprintf(out_s, sizeof out_s, "auto (fit screen native)");
+    else snprintf(out_s, sizeof out_s, "auto (follow scene max <=1080p)");
     LOG("[res] launcher: scene max %s, %s, output %s, quality_preview %s, supersample %d%%\n", max_s,
         g_oh_dyn ? "dynamic 50-100%" : "fixed", out_s, g_oh_preview ? "on" : "off", g_oh_ssaa);
+}
+
+// OHOS display scaling: the swapchain is resized to physical pixels, so a 10:7 unfolded screen only shows the 16:9
+// picture in a width-limited ~80% high box. Return the picture's target lines (not the window's full height) so the
+// caller can size the swapchain to contain exactly that many content lines; the compositor then upscales it to the
+// screen. Follows the same auto rule as output_scale(): scene max capped to 1080 lines.
+int oh_output_swap_content_lines(int window_w, int window_h) {
+    oh_res_load();
+    if (!g_oh_valid || window_w <= 0 || window_h <= 0) return 0;
+    double fit = fmin((double)window_w / 1920.0, (double)window_h / 1080.0);
+    if (fit <= 0.0) return 0;
+    if (g_oh_out_h == -1) {
+        double half = 540.0 * fit;
+        if (half < 360.0) half = 360.0;
+        return (int)lround(half);
+    }
+    if (g_oh_out_h > 0) return g_oh_out_h;
+    double scene_max = g_oh_max_h == -1 ? 540.0 * fit : g_oh_max_h > 0 ? (double)g_oh_max_h : 1080.0;
+    double lines = fmin(1080.0, scene_max);
+    if (lines < 360.0) lines = 360.0;
+    return (int)lround(lines);
 }
 
 static void dyn_update(double now, double gpu_ms) {
@@ -270,10 +291,19 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         if (env_lines > 0) {
             out_lines = env_lines;
         } else if (g_oh_valid) {
-            // Launcher output height (0 = fit screen at native resolution, no 2K cap; -1 = 1/2 native; >0 = that many
-            // base 16:9 lines).
+            // Launcher output height (-1 = 1/2 native; >0 = that many base 16:9 lines). Auto (0) follows the
+            // configured scene maximum (the "渲染最高分辨率" row) as the final compose height, capped at 1080 lines:
+            // 720p scene -> 720p compose, 900p -> 900p, 1080p or higher -> 1080p, 1/2 native -> the half-native lines.
+            // Dynamic resolution only lowers the 3D scene below that maximum; HUD/menu compose stays stable at the
+            // maximum instead of resizing every step. This avoids rendering a 3K native final image (and its
+            // FXAA/SGSR1/color passes) for a 450p-900p scene, while not upscaling the final image beyond the scene's
+            // own maximum either. The present pass still fits/scales it to the window.
             out_auto = g_oh_out_h == 0;
-            out_lines = g_oh_out_h == -1 ? half_base_lines : g_oh_out_h > 0 ? (double)g_oh_out_h : 0.0;
+            double scene_max = g_oh_max_h == -1 ? half_base_lines : g_oh_max_h > 0 ? (double)g_oh_max_h : 1080.0;
+            double auto_lines = scene_max > 0 ? fmin(1080.0, scene_max) : 1080.0;
+            if (auto_lines < 360.0) auto_lines = 360.0;
+            out_lines = g_oh_out_h == -1 ? half_base_lines : g_oh_out_h > 0 ? (double)g_oh_out_h
+                      : g_oh_out_h == 0 ? auto_lines : 0.0;
         } else {
             out_auto = g_settings.out_lines == OUT_AUTO;  // (Auto: 1080 lines at most)
             // Auto with RAM saving on (vulkan/exec.c vk_low_ram - the weak devices): 720. On a Galaxy Tab A9+ (Adreno

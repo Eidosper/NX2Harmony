@@ -153,6 +153,7 @@ export struct PhoneControls {
           (this.editMode ? '_edit' : '_play'))
     }
     .width(this.areaWidth).height(this.areaHeight)
+    .focusable(false)
     .hitTestBehavior(HitTestMode.Transparent)
   }
 }

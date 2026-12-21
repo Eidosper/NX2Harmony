@@ -24,6 +24,7 @@ import { GameButton } from '../common/Widgets';
 
 const KEYCODE_BUTTON_SELECT: number = 2311;   // a controller's Select / View: the Switch's Minus
 const SWITCH_MINUS_BIT: number = 11;
+const GAME_SURFACE_ID: string = 'totk_game_surface';
 
 @Entry
 @Component
@@ -61,9 +62,31 @@ struct Game {
   @State bootElapsed: number = 0;
   @State perfShown: boolean = false;
   @State perfText: string = '';
+  private foreground: boolean = true;
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
+  }
+
+  // HarmonyOS also turns controller presses into ArkUI key/focus events. The physical pad is read directly by the
+  // runtime (ohos_pad.c), so the ArkUI overlay must never keep key focus: only the SDL XComponent is a focus target
+  // during play. Overlays stay touch-only and focus is moved back here after loading/panels/dialogs close.
+  private requestGameFocus(): void {
+    try {
+      this.getUIContext().getFocusController().requestFocus(GAME_SURFACE_ID);
+    } catch (e) {
+      hilog.warn(0x4D47, 'NGGame', 'request game focus: %{public}s', String(e));
+    }
+  }
+
+  private focusGameSoon(): void {
+    setTimeout(() => { this.requestGameFocus(); }, 80);
+  }
+
+  private keepGameFocus(): void {
+    if (!this.foreground || this.loading || this.menuOpen || this.showSettings || this.showCheats ||
+      this.padEditMode || this.textAsk !== undefined) return;
+    this.requestGameFocus();
   }
 
   // The XComponent must span the whole panel: SDL creates its native window when the XComponent is ready and that
@@ -102,6 +125,7 @@ struct Game {
       const msg = capabilityClampNotice();
       this.getUIContext().getPromptAction().showToast({ message: msg.length > 0 ? '已应用（部分能力回退：' + msg + '）' : '已应用（无需重启）' });
       this.showSettings = false;
+      this.focusGameSoon();
     } catch (e) {
       hilog.error(0x4D47, 'NGGame', 'apply settings hot: %{public}s', String(e));
     }
@@ -208,6 +232,7 @@ struct Game {
       if (this.bootPoll >= 0) { clearInterval(this.bootPoll); this.bootPoll = -1; }
       this.configureWindow();
       this.getUIContext().animateTo({ duration: 450, curve: Curve.EaseOut }, () => { this.loading = false; });
+      this.focusGameSoon();
     }
   }
 
@@ -244,7 +269,7 @@ struct Game {
       this.textValue = req.initial;
       this.textAsk = req;
     });
-    this.poll = setInterval(() => { this.checkControllers(); this.refreshCheatBadge(); }, 1000);
+    this.poll = setInterval(() => { this.checkControllers(); this.refreshCheatBadge(); this.keepGameFocus(); }, 1000);
     this.bootPoll = setInterval(() => { this.checkBoot(); }, 250);
     this.checkBoot();
     if (this.perfShown && this.perfPoll < 0) {
@@ -262,18 +287,29 @@ struct Game {
   }
 
   onPageShow(): void {
+    this.foreground = true;
     this.configureWindow();
     totk.setForeground(true);
+    this.focusGameSoon();
   }
 
-  onPageHide(): void { totk.setForeground(false); }
+  onPageHide(): void {
+    this.foreground = false;
+    totk.setForeground(false);
+  }
 
   // The back gesture opens and closes the game menu; it never leaves the game by itself.
   onBackPress(): boolean {
-    if (this.showSettings) {
+    if (this.showCheats) {
+      this.showCheats = false;
+      this.cheatActive = Math.max(0, Math.round(totk.cheatActive()));
+      this.focusGameSoon();
+    } else if (this.showSettings) {
       this.showSettings = false;
+      this.focusGameSoon();
     } else {
       this.menuOpen = !this.menuOpen;
+      if (!this.menuOpen) this.focusGameSoon();
     }
     return true;
   }
@@ -282,6 +318,7 @@ struct Game {
     if (this.textAsk === undefined) return;
     totk.textInputDone(this.textAsk.serial, text);
     this.textAsk = undefined;
+    this.focusGameSoon();
   }
 
   @Builder
@@ -314,10 +351,25 @@ struct Game {
   build() {
     Stack() {
       XComponent({ id: 'SDL_XComponent', type: XComponentType.SURFACE, libraryname: 'SDL3' })
+        .id(GAME_SURFACE_ID)
         .width('100%')
         .height('100%')
         .focusable(true)
         .defaultFocus(true)
+        .onBlur(() => {
+          if (this.foreground && !this.loading && !this.menuOpen && !this.showSettings && !this.showCheats &&
+            !this.padEditMode && this.textAsk === undefined) {
+            setTimeout(() => { this.keepGameFocus(); }, 0);
+          }
+        })
+        // Consume every key on the game surface: gamepad presses are read directly by the runtime and must not drive
+        // ArkUI focus navigation or activate overlay nodes. Select has no GameControllerKit monitor, so it stays here.
+        .onKeyEvent((event: KeyEvent): boolean => {
+          if (event.keyCode === KEYCODE_BUTTON_SELECT && (event.type === KeyType.Down || event.type === KeyType.Up)) {
+            totk.setPadKey(SWITCH_MINUS_BIT, event.type === KeyType.Down);
+          }
+          return true;
+        })
       if (this.loading) {
         LoadingOverlay({ step: this.bootStep, overall: this.bootOverall, amount: this.bootAmount, elapsed: this.bootElapsed })
           .transition(TransitionEffect.OPACITY)
@@ -333,6 +385,7 @@ struct Game {
           .opacity(this.settings.get('overlay_auto_transparent') === 'on' &&
             !this.perfSolid && !this.padEditMode ? 0.7 : 1.0)
           .position({ x: 10, y: 46 })
+          .focusable(false)
           .hitTestBehavior(this.settings.get('overlay_auto_transparent') === 'on' && !this.padEditMode
             ? HitTestMode.Default : HitTestMode.None)
           .onClick(() => { this.tapPerfOverlay(); })
@@ -359,6 +412,7 @@ struct Game {
         .border({ width: { left: 1, right: 1, bottom: 1.5 }, color: alpha(GameProfile.accent, 0.7) })
         .opacity(0.55)
         .position({ x: (this.areaWidth - 64) / 2, y: 0 })
+        .focusable(false)
         .responseRegion({ x: -14, y: 0, width: 92, height: 34 })
         .onClick(() => { this.menuOpen = true; })
         .accessibilityText('游戏菜单')
@@ -379,6 +433,7 @@ struct Game {
             this.padCustomEnabled = true;
             this.persistSettings();
             this.getUIContext().getPromptAction().showToast({ message: '按键位置已保存' });
+            this.focusGameSoon();
           } })
         }
         .width('62%')
@@ -388,16 +443,18 @@ struct Game {
         .border({ width: 1, color: alpha(GameProfile.accent, 0.55) })
         .position({ x: this.areaWidth > 0 ? (this.areaWidth - this.areaWidth * 0.62) / 2 : 0,
           y: this.areaHeight > 0 ? this.areaHeight - 62 : 0 })
+        .focusable(false)
         .zIndex(20)
       }
       if (this.menuOpen) {
         GameMenu({ touchMode: this.touchMode, dualStick: this.dualStick, standard: this.standardPad,
           cheatActive: this.cheatActive,
-          onResume: () => { this.menuOpen = false; },
+          onResume: () => { this.menuOpen = false; this.focusGameSoon(); },
           onSettings: () => {
             this.settings = TotkSettings.load(this.context().filesDir);
             this.menuOpen = false;
             this.showSettings = true;
+            this.focusGameSoon();
           },
           onTouchMode: () => {
             this.touchMode = this.touchMode === 'auto' ? 'show' : this.touchMode === 'show' ? 'hide' : 'auto';
@@ -417,10 +474,12 @@ struct Game {
             this.menuOpen = false;
             this.padCustomEnabled = true;
             this.padEditMode = true;
+            this.focusGameSoon();
           },
           onCheats: () => {
             this.menuOpen = false;
             this.showCheats = true;
+            this.focusGameSoon();
           },
           onHome: () => { this.goHome(); } })
       }
@@ -432,7 +491,7 @@ struct Game {
               focusGroup: this.settingsGroup, focusTick: this.settingsFocusTick,
               onApply: () => { this.applySettings(); },
               onHotApply: () => { this.applySettingsHot(); },
-              onClose: () => { this.showSettings = false; } })
+              onClose: () => { this.showSettings = false; this.focusGameSoon(); } })
           }
           .width('88%').height('92%')
           .padding(14)
@@ -449,6 +508,7 @@ struct Game {
               onClose: () => {
                 this.showCheats = false;
                 this.cheatActive = Math.max(0, Math.round(totk.cheatActive()));
+                this.focusGameSoon();
               }
             })
           }
@@ -467,12 +527,6 @@ struct Game {
     .height('100%')
     .backgroundColor(Color.Black)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-    .onKeyEvent((event: KeyEvent) => {
-      if (event.keyCode === KEYCODE_BUTTON_SELECT && (event.type === KeyType.Down || event.type === KeyType.Up)) {
-        totk.setPadKey(SWITCH_MINUS_BIT, event.type === KeyType.Down);
-        event.stopPropagation();
-      }
-    })
     .onAreaChange((_old: Area, area: Area) => {
       this.areaWidth = Number(area.width);
       this.areaHeight = Number(area.height);

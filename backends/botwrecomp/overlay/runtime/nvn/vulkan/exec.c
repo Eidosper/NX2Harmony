@@ -6435,7 +6435,8 @@ static _Atomic int cbwin_snap_env = -1;
 // or another of them) before nearly every draw. Each draw receives a submission-scoped transient snapshot (or shares
 // the submission's snapshot when UpdateUniformBuffer only writes inside the patched row window) plus the 16..1040-byte
 // patch buffer for its rows, keeping sync_lag and CPU writes race-free on both placed-heap and copy-mode GPUs (Mali).
-// LARECOMP_CB_WINDOW=1 / 0: force on / off; default on for Mali copy mode; LARECOMP_AB=<frames>:cbwin alternates it.
+// LARECOMP_CB_WINDOW=1 / 0: force on / off; default on for copy-mode GPUs (ARM Mali and Huawei Maleoon, whose Vulkan
+// driver has no host-visible heap import and copies constant buffers through CPU memory); LARECOMP_AB=<frames>:cbwin alternates it.
 static bool cbwin_wanted(void) {
     int cur = atomic_load_explicit(&cbwin_env, memory_order_relaxed);
     if (cur == -2) {
@@ -6445,7 +6446,7 @@ static bool cbwin_wanted(void) {
     }
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
     bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
-    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && vk_driver_is_mali());
+    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && (vk_driver_is_mali() || vk_driver_is_maleoon()));
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
     return on;
 }

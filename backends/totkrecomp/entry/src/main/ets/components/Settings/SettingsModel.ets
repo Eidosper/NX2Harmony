@@ -91,7 +91,7 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('fps_cap', '性能', '帧率上限', '30',
     [new Choice('auto', '自动 30/60'), new Choice('30', '30'), new Choice('60', '60'),
       new Choice('40', '40/45 折中'), new Choice('unlocked', '解锁（最高 120）')],
-    '自动：运行时按性能在 30/60 间调整；40/45 由屏幕刷新率决定（120Hz→40，90Hz→45，60Hz→30）；解锁：最快到屏幕上限（最高 120）'),
+    '自动：运行时按性能在 30/60 间调整；40/45 由屏幕刷新率决定（120Hz→40，90Hz→45，60Hz→30）；解锁：最快到屏幕上限（最高 120）；动态分辨率在解锁模式下以 60 帧为保底目标，不会为了冲 120 一路降分辨率'),
   new SettingOption('render_res', '性能', '渲染分辨率', 'game',
     [new Choice('game', '1x 游戏'), new Choice('dynamic', '动态分辨率'), new Choice('75%', '75%'),
       new Choice('50%', '50%'), new Choice('25%', '25%'), new Choice('2x', '2x 超采样')],
@@ -302,6 +302,8 @@ export class Preset {
 const PRESET_KEYS: string[] = ['fps_cap', 'render_res', 'console_mode', 'upscaler', 'aa', 'shadows', 'shadow_cascades',
   'point_shadows', 'far_clamp', 'output_res'];
 export const PRESETS: Preset[] = [
+  new Preset('60 帧', '60 帧 · 掌机 50% 渲染（540p 档）· 1080 输出 · SGSR1+FXAA · 阴影低', PRESET_KEYS,
+    ['60', '50%', 'handheld', 'sgsr1', 'fxaa', 'low', '1', '2', '5000', '1080']),
   new Preset('流畅', '30 帧 · 50% 渲染 · 1080 输出 · SGSR1 · 阴影中', PRESET_KEYS,
     ['30', '50%', 'handheld', 'sgsr1', 'fxaa', 'medium', '2', '4', '8000', '1080']),
   new Preset('均衡', '自动 30/60 · 1x 渲染 · 1080 输出 · SGSR1 · 阴影中', PRESET_KEYS,

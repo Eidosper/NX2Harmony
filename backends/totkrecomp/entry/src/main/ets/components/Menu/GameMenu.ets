@@ -31,6 +31,7 @@ struct MenuTile {
     .border({ width: 1, color: this.pressed ? GameProfile.accent : Ui.line })
     .scale({ x: this.pressed ? 0.96 : 1, y: this.pressed ? 0.96 : 1 })
     .animation({ duration: 140, curve: Curve.Friction })
+    .focusable(false)
     .onTouch((e: TouchEvent) => {
       if (e.type === TouchType.Down) this.pressed = true;
       if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.pressed = false;
@@ -126,5 +127,6 @@ export struct GameMenu {
     }
     .width('100%')
     .height('100%')
+    .focusable(false)
   }
 }

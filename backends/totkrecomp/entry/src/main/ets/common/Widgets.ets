@@ -39,6 +39,7 @@ export struct GameButton {
     .opacity(this.active ? 1 : 0.45)
     .scale({ x: this.pressed ? 0.95 : 1, y: this.pressed ? 0.95 : 1 })
     .animation({ duration: 160, curve: Curve.Friction })
+    .focusable(false)
     .onTouch((e: TouchEvent) => {
       if (!this.active) return;
       if (e.type === TouchType.Down) this.pressed = true;

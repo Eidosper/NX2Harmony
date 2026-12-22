@@ -41,6 +41,7 @@ uint64_t renderer_present_count(void);  // vulkan/device.c: the game's frames
 int vk_fg_status(const char **why);     // vulkan/lsfg/lsfg_present.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
 int vk_vrs_mode(void);                  // vulkan/exec.c: 1 when VRS is active (LARECOMP_VRS)
 int vk_bg_compile_busy(void);           // vulkan/exec.c: 1 while background shader/pipeline compile or prewarm runs
+void vk_bg_compile_info(int *active, int *queued, int *max_age_ms);  // vulkan/exec.c: running/queued jobs, longest age
 bool framepace_on(void);                // hle/framepace.c: the frame pacer runs the game (else its own 30)
 int framepace_target(void);             // hle/framepace.c: the frame rate aimed at now (0: no limit)
 uint64_t vk_frame_counter(void);        // vulkan/device.c: the window's presents of game frames
@@ -466,8 +467,20 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         // 帧率区
         text("FRAME RATE", 228, 16, 8, 0xFF92A5BC);
         if (vk_bg_compile_busy()) {
-            float cwidth = text_w("COMPILE", 7.2f);
-            text("COMPILE", 342 - cwidth - 2, 16, 7.2f, 0xFFFFB454);
+            int ca = 0, cq = 0, cage = 0;
+            char ctag[32];
+            vk_bg_compile_info(&ca, &cq, &cage);
+            if (ca > 0 && cq > 0 && cage >= 1) snprintf(ctag, sizeof ctag, "COMPILE %d+%d %ds", ca, cq, cage);
+            else if (ca > 0 && cq > 0) snprintf(ctag, sizeof ctag, "COMPILE %d+%d", ca, cq);
+            else if (ca > 0 && cage >= 1) snprintf(ctag, sizeof ctag, "COMPILE %d %ds", ca, cage);
+            else if (ca > 0) snprintf(ctag, sizeof ctag, "COMPILE %d", ca);
+            else if (cq > 0) snprintf(ctag, sizeof ctag, "COMPILE +%d", cq);
+            else snprintf(ctag, sizeof ctag, "COMPILE");
+            float csize = 7.4f, cw = text_w(ctag, csize);
+            float cavail = 338 - (228 + text_w("FRAME RATE", 8) + 5);
+            while (csize > 5.4f && cw > cavail) { csize -= 0.4f; cw = text_w(ctag, csize); }
+            bg_rect(340 - cw - 3.5f, 6.5f, 340, 22, 4, 0x33FF9F43);
+            text(ctag, 338 - cw, 16, csize, 0xFFFFC46B);
         }
         char fa[16], msa[16], lwa[16], msline[72];
         number(fa, fps);

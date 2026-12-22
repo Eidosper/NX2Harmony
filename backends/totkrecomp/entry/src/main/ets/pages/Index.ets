@@ -4,7 +4,6 @@
 // the game page (pages/Game, the native runtime). Landscape and full screen, as the game: the art and the start on
 // the left, the pages on the right.
 import { common } from '@kit.AbilityKit';
-import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import totk from 'libtotkrecomp.so';
@@ -47,24 +46,8 @@ struct Launcher {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
-  // SDL3's startup chain loads this page itself and can reset the window's immersive flags after the ability's
-  // onWindowStageCreate ran; re-apply them here so the launcher fills the whole panel instead of leaving a white
-  // navigation-indicator strip along the bottom.
-  private async configureWindow(): Promise<void> {
-    try {
-      const win = await window.getLastWindow(this.context());
-      await win.setWindowLayoutFullScreen(true);
-      await win.setSpecificSystemBarEnabled('status', false);
-      await win.setSpecificSystemBarEnabled('navigationIndicator', false);
-      win.setWindowBackgroundColor(Ui.bg);
-    } catch (e) {
-      hilog.error(0x4D47, 'NGGame', 'launcher window configuration: %{public}s', String(e));
-    }
-  }
-
   aboutToAppear(): void {
     const filesDir = this.context().filesDir;
-    this.configureWindow();
     // Sets LARECOMP_DATA_ROOT/LARECOMP_NATIVE/LARECOMP_ROMFS (old game-v143/romfs.bin in place) and links the old
     // save folder to <files>/save/save_0 before checkData()/Game; start() is idempotent and called again on Game.
     hilog.info(0x4D47, 'NGGame', 'prepare: %{public}s', totk.start(filesDir));
@@ -78,8 +61,6 @@ struct Launcher {
 
   onPageShow(): void {
     this.checkData();
-    this.configureWindow();
-    setTimeout(() => { this.configureWindow(); }, 400);
   }
 
   // What is on this phone already: the TOTKDroid ExeFS (<files>/extracted/exefs/main.npdm), the old backend's RomFS
@@ -267,5 +248,6 @@ struct Launcher {
     .width('100%')
     .height('100%')
     .backgroundColor(Ui.bg)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

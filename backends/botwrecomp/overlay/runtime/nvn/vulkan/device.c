@@ -28,6 +28,7 @@
 #include "../../ohos_xeg.h"
 #include "../../ohos_rt.h"
 #include "vk.h"
+#include "zihao_step1.h"  // (Zihao Step 1: read-only frame record, off unless LARECOMP_ZIHAO_ANALYZE=1)
 #ifndef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
 #define VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME "VK_ANDROID_external_memory_android_hardware_buffer"
 #endif
@@ -2361,6 +2362,15 @@ void backend_present(NvnTexture *t) {
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
+    // Zihao Step 1: the final present reads the presented texture; then the game passes recorded since the previous
+    // present are this frame, reported and closed, and the next frame opens. Read-only, nothing runs unless
+    // LARECOMP_ZIHAO_ANALYZE=1.
+    if (zihao_step1_on()) {
+        uint64_t zr = zihao_step1_res_hash(b->image ? (uint64_t)(uintptr_t)b->image : ((uint64_t)t->addr ^ (uint64_t)(uintptr_t)t), 0, 0,
+                                           0, 0, 0, (uint32_t)b->format, 1);
+        zihao_step1_frame_access(zr, 0);
+        zihao_step1_frame_end();
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     {
         extern void tex_check_kick(void);
@@ -2498,6 +2508,7 @@ void backend_present(NvnTexture *t) {
     frames++;
     total_frames++;
     g_frame_counter++;
+    zihao_step1_frame_begin(total_frames);  // (Zihao Step 1: the next presented frame; a no-op when analysis is off)
 #if defined(__OHOS__)
     ohos_loadtest_on_frame(SDL_GetTicksNS());
 #endif

@@ -5,9 +5,10 @@
 # Usage: pwsh -File build_ohos_runtime.ps1 [-NoStage] [-Jobs N] [-DebugBuild] [-StubShaders]
 #   -NoStage     skip stage_ohos_runtime.py (default: stage first, so overlay edits are picked up)
 #   -DebugBuild  -O0 -g (default: -O2 -g like upstream android/CMakeLists.txt)
+#   -OptLevel    optimization flag; default -O2, pass -O3 for the O3 A/B build
 #   -StubShaders link work/botwrecomp-ohos/stubs/shaders_stub.c instead of the real runtime/nvn/vulkan/shaders.c
 #                (+ prepared/botwrecomp/ohos-deps/lib/libshaderc_shared.so from shaderc v2026.3)
-param([switch]$NoStage, [int]$Jobs = 0, [switch]$DebugBuild, [switch]$StubShaders)
+param([switch]$NoStage, [int]$Jobs = 0, [switch]$DebugBuild, [ValidateSet('-O2','-O3','-Os')][string]$OptLevel = '-O2', [switch]$StubShaders)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $repo = (Resolve-Path "$here\..\..\..").Path
@@ -79,7 +80,7 @@ $incdirs = @("-I$compat", "-I$stage\runtime", "-I$stage\runtime\nvn", "-I$stage\
     "-I$vpx\include")
 $defs = @('-DVK_NO_PROTOTYPES', '-DIMGUI_IMPL_VULKAN_USE_VOLK', '-DVMA_STATIC_VULKAN_FUNCTIONS=0', '-DVMA_DYNAMIC_VULKAN_FUNCTIONS=1',
     '-DLARECOMP_NO_FFMPEG', "-DGAMELIB_ID=`"$gamelibId`"")
-$opt = if ($DebugBuild) { @('-O0', '-g') } else { @('-O2', '-g') }
+$opt = if ($DebugBuild) { @('-O0', '-g') } else { @($OptLevel, '-g') }
 $common = @('--target=aarch64-linux-ohos', "--sysroot=$sysroot") + $opt + @('-fPIC', '-fno-strict-aliasing', '-fno-omit-frame-pointer',
     '-Wno-unused-function', '-Wno-format', '-Wno-int-conversion', '-Wno-incompatible-function-pointer-types',
     '-Wno-implicit-function-declaration', '-Wno-pointer-sign', '-Wno-deprecated-declarations', ('-ffile-prefix-map=' + ($repo -replace '\\', '/') + '/=nx2h/'))
@@ -104,7 +105,7 @@ foreach ($f in $cxx) {
     if ((Test-Path $o) -and ((Get-Item $o).LastWriteTime -ge $f.LastWriteTime)) { continue }
     $todo += [pscustomobject]@{ Src = $f.FullName; Obj = $o; Cxx = $true; Name = $f.Name }
 }
-"compiling $($todo.Count) of $($c.Count + $cxx.Count) sources (jobs=$Jobs, $(if ($DebugBuild) { 'debug -O0' } else { 'release -O2' }))"
+"compiling $($todo.Count) of $($c.Count + $cxx.Count) sources (jobs=$Jobs, $(if ($DebugBuild) { 'debug -O0' } else { 'release ' + $OptLevel }))"
 $failed = @()
 if ($todo.Count) {
     $results = $todo | ForEach-Object -Parallel {

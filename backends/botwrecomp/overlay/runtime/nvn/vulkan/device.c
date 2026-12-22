@@ -27,6 +27,7 @@
 #include "../../ohos_loadtest.h"
 #include "../../ohos_xeg.h"
 #include "../../ohos_rt.h"
+#include "../../perf_trace.h"
 #include "vk.h"
 #include "zihao_step1.h"  // (Zihao Step 1: read-only frame record, off unless LARECOMP_ZIHAO_ANALYZE=1)
 #ifndef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
@@ -2117,6 +2118,7 @@ static void vsync_update(uint64_t queued) {
     uint64_t a = 0;
     for (uint32_t i = 0; i < n; i++) if (past[i].actualPresentTime > a) a = past[i].actualPresentTime;
     if (a <= vs_anchor) return;
+    perf_trace_note_present_time(a);
     if (vs_anchor && p) {
         uint64_t r = (a - vs_anchor) % p;
         __atomic_store_n(&vs_fit, (r < p - r ? r : p - r) < p / 8, __ATOMIC_RELAXED);
@@ -2350,11 +2352,19 @@ void backend_represent(void) {
 }
 
 #if defined(__ANDROID__) || defined(__OHOS__)
+static struct { bool ok; float vx, vy, vw, vh, pv[8]; } fg_place;
 void vk_present_now(NvnTexture *t, uint64_t asked) {  // (the window's half of backend_present; asked: when the game's
     present_asked = asked;                              // thread handed it over)
     // Intermediate generated frames do not have a one-to-one mapping to game handoffs.
     uint64_t render_start = g_benchmark && display_timing && asked && !g_settings.lsfg && bench_present_stages_on()
                             ? plat_now_ns() : 0;
+    uint64_t pt_w0 = 0, pt_c0 = 0;
+    int pt_presented = 0;
+    if (perf_trace_on()) {
+        pt_w0 = perf_trace_now_ns();
+        pt_c0 = perf_trace_thread_cpu_ns();
+        perf_trace_note_handoff(asked);
+    }
 #else
 void backend_present(NvnTexture *t) {
 #endif
@@ -2379,30 +2389,6 @@ void backend_present(NvnTexture *t) {
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
 #endif
     static const float black[4] = {0, 0, 0, 1};
-#if defined(__ANDROID__) || defined(__OHOS__)
-    // Frame generation (lsfg/lsfg_present.c, Video > Frame generation): the frames between the previous game frame and
-    // this one, each presented as a frame of its own through the same upscaler and overlay - placed as the last game
-    // frame was - and held for its share of the game's frame; the game's frame last, so the picture is a frame behind
-    static struct { bool ok; float vx, vy, vw, vh, pv[8]; } fg_place;
-    {
-        extern int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns);
-        TexBackend *gen[3];
-        uint64_t hold = 0;
-        int ng = fg_place.ok ? vk_fg_frame(b, gen, &hold, __atomic_load_n(&vs_period, __ATOMIC_RELAXED)) : 0;
-        uint64_t base = plat_now_ns();
-        for (int g = 0; g < ng; g++) {
-            if (!vk_frame_begin(black)) { ng = g; break; }
-            VkCommandBuffer cb = vk_cmd();
-            vk_present_draw(cb, gen[g], fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
-            g_drawing_generated = true;
-            menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
-            g_drawing_generated = false;
-            g_present_at = g ? base + (uint64_t)g * hold : 0;
-            vk_frame_end(NULL);
-        }
-        if (ng) g_present_at = base + (uint64_t)ng * hold;
-    }
-#endif
     uint64_t t0 = SDL_GetTicksNS();
 #if defined(__ANDROID__) || defined(__OHOS__)
     bool have = frame_begin_timed(black, render_start);
@@ -2499,7 +2485,43 @@ void backend_present(NvnTexture *t) {
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
         vk_frame_end(shot ? "build/window.png" : NULL);
+        pt_presented = 1;
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+#if defined(__ANDROID__) || defined(__OHOS__)
+        // FG v2: the real game frame was just presented. Only if the gate has GPU headroom, generate a predicted frame
+        // and offer it for the next display slot; never delay or sleep the game frame on its account.
+        {
+            static uint64_t fg_last_asked;
+            static double fg_dt_ema;
+            if (asked && fg_last_asked && asked > fg_last_asked) {
+                uint64_t d = asked - fg_last_asked;
+                if (d > 1000000ull && d < 500000000ull)
+                    fg_dt_ema = fg_dt_ema > 0 ? fg_dt_ema * 0.9 + (double)d * 0.1 : (double)d;
+            }
+            fg_last_asked = asked;
+            extern int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t game_dt_ns, double gpu_ms,
+                                   uint64_t vsync_ns, int display_timing);
+            TexBackend *gen = NULL;
+            double gpu_ms = vk_frame_gpu_ms();
+            uint64_t vsync = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+            if (fg_place.ok && vk_fg_frame(b, &gen, (uint64_t)fg_dt_ema, gpu_ms, vsync, display_timing ? 1 : 0) && gen) {
+                uint64_t base = plat_now_ns();
+                if (vk_frame_begin(black)) {
+                    VkCommandBuffer gcb = vk_cmd();
+                    vk_gp_note(gcb, "present: generated frame");
+                    vk_present_draw(gcb, gen, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+                    g_drawing_generated = true;
+                    menu_render((void *)gcb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+                    g_drawing_generated = false;
+                    g_present_at = display_timing ? base + (vsync ? vsync : 16666667ull) : 0;
+                    vk_frame_end(NULL);
+                    perf_trace_note_present(0, 1);
+                } else {
+                    renderer_submit();  // flush the recorded FG dispatch if no predicted window image is available
+                }
+            }
+        }
+#endif
     } else {
         renderer_submit();
     }
@@ -2804,6 +2826,14 @@ void backend_present(NvnTexture *t) {
         frames = 0;
         last_fps_time = now;
     }
+#if defined(__ANDROID__) || defined(__OHOS__)
+    if (perf_trace_on()) {
+        perf_trace_note_cpu(PERF_CPU_PRESENT, perf_trace_now_ns() - pt_w0, perf_trace_thread_cpu_ns() - pt_c0);
+        if (pt_presented) perf_trace_note_present(1, 0);
+        perf_trace_tick(total_frames);
+        perf_trace_frame_log(total_frames, asked);
+    }
+#endif
 }
 
 // ================================================================== UI thread

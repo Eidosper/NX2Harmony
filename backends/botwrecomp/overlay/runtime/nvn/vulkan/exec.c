@@ -36,6 +36,7 @@
 #include "zihao_step1.h"  // (Zihao Step 1: read-only frame record, off unless LARECOMP_ZIHAO_ANALYZE=1)
 #include "../../ohos_hdr.h"
 #include "../../ohos_fg.h"
+#include "../../perf_trace.h"
 #include "../../ohos_xeg_upscale.h"
 #include "../../ohos_lut.h"
 #include "../../ohos_rt.h"
@@ -103,6 +104,10 @@ static uint64_t prof_set_loop, prof_set_v, prof_set_f, prof_set_bind, prof_set_a
 static uint64_t prof_tex_pre, prof_tex_refix, prof_idx, prof_vcopy;
 // (CPU-2 prof3: inside begin_pass / vk_end_pass, LARECOMP_VK_PROF=1)
 static uint64_t prof3_end, prof3_bar, prof3_att, prof3_begin, prof3_post, prof3_eend, prof3_efg;
+static uint64_t prof3_batch_used;  // (sets actually handed out; allocated - used = wasted batch remainder)
+static uint64_t prof_alloc_calls, prof_alloc_sets;  // (driver vkAllocateDescriptorSets calls / sets allocated, all modes)
+static _Atomic uint64_t prof_bar_all_calls, prof_bar_all_ns;  // (every vk_full_barrier / scoped pass barrier call)
+static uint64_t prof_pass_bar_emitted, prof_pass_bar_skipped;
 static uint64_t prof_set_calls[2], prof_set_hits_st[2], prof_set_miss_st[2];
 static VkQueryPool prof_qp;
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
@@ -171,7 +176,7 @@ void vk_collect_dead(void);
 #define SUBS 8
 #endif
 #define SET_BATCH 16
-#define SET_BATCH_SLOTS 128
+#define SET_BATCH_SLOTS 256  // (first 128 kept for legacy hash mode; new probe mode uses all 256)
 typedef struct { VkDescriptorSetLayout layout; VkDescriptorSet sets[SET_BATCH]; uint8_t n, next; } SetBatch;
 typedef struct {
     VkCommandBuffer main, upload;
@@ -186,6 +191,7 @@ static Sub subs[SUBS];
 static int cur_sub;
 static void ss_forget(void);
 static uint64_t submit_seq;  // last submitted
+static int set_batch_mode_get(void);  // (defined with the descriptor set allocator)
 #if defined(__ANDROID__) || defined(__OHOS__)
 // The last submission with the game's commands in it (backend_execute's), and whether some are not submitted yet.
 // The game's fences (nvnQueueFenceSync) right after its submission went to the next one - the window's present,
@@ -482,6 +488,8 @@ typedef struct {
 #if defined(__ANDROID__) || defined(__OHOS__)
     uint64_t frame[CQ_MAX], host_ns[CQ_MAX];  // opt-in diagnostics: identity at command execution, not query resolution
     bool presentation;
+    uint64_t host_submit_ns;  // when the submission reached vkQueueSubmit2 (perf_trace)
+    uint64_t perf_frame_id;   // renderer_present_count() when submitted (perf_trace)
 #endif
 } CounterQ;
 static CounterQ cq[SUBS];
@@ -609,6 +617,7 @@ void vk_pace_frame(void) {
     if (g_benchmark && !first && p > 100000000ull) benchmark_frame(p / 1e6, (p > wt ? p - wt : 0) / 1e6, (p > wt ? p - wt : 0) / 1e6, -1, -1);  // (its window keeps these too)
     if (first || p > 100000000ull) return;  // (loading, a hitch: not a pace)
     double busy = (p > wt ? p - wt : 0) / 1e6;
+    if (perf_trace_on()) perf_trace_note_game_pace(p, (uint64_t)(busy * 1e6), wt);
 #if defined(__ANDROID__) || defined(__OHOS__)
     // LARECOMP_VK_ASYNC: the frame is two threads' work - the game's (busy) and the render thread's (its last frame)
     extern bool vk_async_on(void);
@@ -856,6 +865,8 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
                 vk_timing_trace_submission(ns, q->presentation);
             }
             if (s1 > last_end) last_end = s1;
+            perf_trace_gpu_submit(s0, s1, q->presentation ? 1 : 0, q->seq, q->host_submit_ns, q->perf_frame_id,
+                                  cq_offset, cq_calibrated ? 1 : 0);
         } else vk_timing_trace_query_failure(result, 0, q->seq);
     }
 #endif
@@ -944,11 +955,16 @@ static Sub *sub(void) {
                 prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
             s->ts = false;
         }
-        for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
+        if (set_batch_mode_get() != 2 || s->cur_pool >= 1) {
+            // Mode 2 (probe batch) keeps each slot's descriptor pools and per-layout batches across submissions while
+            // the current pool has room: the 16-set batch left over from one submission is consumed by the next ones.
+            // Once a second pool was created, reset here (the slot's previous submission is done) and start over.
+            for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
+            s->cur_pool = 0;
+            s->cur_pool_sets = 0;
+            memset(s->sb, 0, sizeof s->sb);
+        }
         if (s->cpool) vkResetCommandPool(g_vk.dev, s->cpool, 0);
-        s->cur_pool = 0;
-        s->cur_pool_sets = 0;
-        memset(s->sb, 0, sizeof s->sb);
         s->seq = submit_seq + 1;
         s->main_begun = s->upload_begun = false;
     }
@@ -1041,12 +1057,65 @@ VkCommandBuffer vk_upload_cmd(void) {
     return s->upload;
 }
 
+static int pass_barrier_mode = -1;  // 0: full (default), 1: scoped pass barrier (LARECOMP_VK_BARRIER=scoped)
+static int pass_barrier_mode_get(void) {
+    if (pass_barrier_mode >= 0) return pass_barrier_mode;
+    const char *e = getenv("LARECOMP_VK_BARRIER");
+    pass_barrier_mode = 0;
+    if (e && (!strcasecmp(e, "scoped") || !strcmp(e, "1") || !strcasecmp(e, "true"))) pass_barrier_mode = 1;
+    LOG("[vk] pass barrier: %s (LARECOMP_VK_BARRIER=%s)\n", pass_barrier_mode ? "scoped" : "full", e ? e : "default");
+    return pass_barrier_mode;
+}
+
+static void vk_barrier_timed(VkCommandBuffer cb, const VkDependencyInfo *di) {
+    if (prof > 0) {
+        uint64_t t0 = plat_now_ns();
+        vkCmdPipelineBarrier2(cb, di);
+        uint64_t dt = plat_now_ns() - t0;
+        atomic_fetch_add_explicit(&prof_bar_all_calls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&prof_bar_all_ns, dt, memory_order_relaxed);
+    } else {
+        vkCmdPipelineBarrier2(cb, di);
+    }
+}
+
 void vk_full_barrier(VkCommandBuffer cb) {
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-    vkCmdPipelineBarrier2(cb, &di);
+    vk_barrier_timed(cb, &di);
+}
+
+// LARECOMP_VK_BARRIER=scoped: same "all prior writes visible to all following work" semantics at a pass boundary,
+// without ALL_COMMANDS/MEMORY_WRITE/READ: explicit shader/attachment/transfer stages and accesses.  A/B-only for
+// the first HAP; default remains vk_full_barrier().
+static void vk_pass_barrier(VkCommandBuffer cb) {
+    if (pass_barrier_mode_get() == 0) {
+        vk_full_barrier(cb);
+        return;
+    }
+    const VkPipelineStageFlags2 st =
+        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = st,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           .dstStageMask = st,
+                           .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                                            VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vk_barrier_timed(cb, &di);
 }
 
 static void ring_retire(void);
@@ -1194,6 +1263,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         pthread_mutex_lock(&cq_lock);
         cq[cur_sub].ts = true;
         cq[cur_sub].presentation = wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE;
+        cq[cur_sub].host_submit_ns = plat_now_ns();
+        cq[cur_sub].perf_frame_id = renderer_present_count();
         pthread_mutex_unlock(&cq_lock);
     }
 #endif
@@ -1358,41 +1429,79 @@ static VkDescriptorPool sub_pool(Sub *s, int need) {
     }
 }
 
+static int set_batch_mode = -1;  // 0: single alloc, 1: legacy 128-slot hash batch, 2: 256-slot open-address batch (default)
+static int set_batch_mode_get(void) {
+    if (set_batch_mode >= 0) return set_batch_mode;
+    const char *e = getenv("LARECOMP_SET_BATCH");
+    int m = 2;  // default: per-layout probe keeps every batch's unused sets (legacy 1 kept for same-HAP A/B)
+    if (e && *e) {
+        if (!strcmp(e, "0")) m = 0;
+        else if (!strcmp(e, "1") || !strcasecmp(e, "legacy")) m = 1;
+        else if (!strcmp(e, "2") || !strcasecmp(e, "probe")) m = 2;
+        else m = atoi(e) ? 2 : 0;
+    }
+    set_batch_mode = m;
+    LOG("[vk] descriptor set allocator: %s (LARECOMP_SET_BATCH=%s)\n",
+        m == 0 ? "single" : m == 1 ? "legacy hash batch" : "probe batch", e ? e : "default");
+    return m;
+}
+
+static bool set_batch_fill(Sub *s, SetBatch *b, VkDescriptorSetLayout layout) {
+    VkDescriptorPool pool = sub_pool(s, SET_BATCH);
+    VkDescriptorSetLayout layouts[SET_BATCH];
+    for (int i = 0; i < SET_BATCH; i++) layouts[i] = layout;
+    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                      .descriptorPool = pool, .descriptorSetCount = SET_BATCH, .pSetLayouts = layouts};
+    VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, b->sets);
+    if (r != VK_SUCCESS) { b->layout = VK_NULL_HANDLE, b->n = b->next = 0; return false; }
+    b->layout = layout, b->n = SET_BATCH, b->next = 0;
+    s->cur_pool_sets += SET_BATCH;
+    prof3_batch_calls++, prof3_batch_sets += SET_BATCH;
+    prof_alloc_calls++, prof_alloc_sets += SET_BATCH;
+    return true;
+}
+
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
     Sub *s = sub();
-    static int batch_on = -1;
-    if (batch_on < 0) {
-        const char *e = getenv("LARECOMP_SET_BATCH");
-        batch_on = !(e && *e && atoi(e) == 0);  // (CPU-2 A/B: LARECOMP_SET_BATCH=0 single allocs)
-    }
-    if (batch_on && layout) {
+    int mode = set_batch_mode_get();
+    if (mode && layout) {
         uint32_t h = (uint32_t)((((uintptr_t)layout >> 4) * 2654435761u) ^ 0x9e3779b9u);
-        SetBatch *b = &s->sb[(h ^ (h >> 13)) & (SET_BATCH_SLOTS - 1)];
-        if (b->layout != layout || b->next >= b->n) {
-            VkDescriptorPool pool = sub_pool(s, SET_BATCH);
-            VkDescriptorSetLayout layouts[SET_BATCH];
-            for (int i = 0; i < SET_BATCH; i++) layouts[i] = layout;
-            VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                              .descriptorPool = pool, .descriptorSetCount = SET_BATCH, .pSetLayouts = layouts};
-            VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, b->sets);
-            if (r == VK_SUCCESS) {
-                b->layout = layout, b->n = SET_BATCH, b->next = 0;
-                s->cur_pool_sets += SET_BATCH;
-                prof3_batch_calls++, prof3_batch_sets += SET_BATCH;
-                return b->sets[b->next++];
-            }
-            b->layout = VK_NULL_HANDLE, b->n = b->next = 0;  // (fall through to one)
-        } else {
+        if (mode == 1) {
+            SetBatch *b = &s->sb[(h ^ (h >> 13)) & 127];  // legacy: direct-mapped 128 slots (collides across layouts)
+            if (b->layout != layout || b->next >= b->n)
+                if (!set_batch_fill(s, b, layout)) goto single_alloc;
+            prof3_batch_used++;
             return b->sets[b->next++];
         }
+        // mode 2: open addressing with 256 slots; a layout keeps its slot for the whole submission, so an
+        // unconsumed 16-set batch is never thrown away because another layout hashed to the same slot.
+        uint32_t slot = (h ^ (h >> 13)) & (SET_BATCH_SLOTS - 1);
+        for (int probe = 0; probe < 48; probe++, slot = (slot + 1) & (SET_BATCH_SLOTS - 1)) {
+            SetBatch *b = &s->sb[slot];
+            if (b->layout == layout) {
+                if (b->next >= b->n && !set_batch_fill(s, b, layout)) goto single_alloc;
+                prof3_batch_used++;
+                return b->sets[b->next++];
+            }
+            if (b->layout == VK_NULL_HANDLE) {
+                if (!set_batch_fill(s, b, layout)) goto single_alloc;
+                prof3_batch_used++;
+                return b->sets[b->next++];
+            }
+        }
     }
+single_alloc:
     for (;;) {
         VkDescriptorPool pool = sub_pool(s, 1);
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                           .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout};
         VkDescriptorSet set;
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
-        if (r == VK_SUCCESS) { s->cur_pool_sets++; return set; }
+        if (r == VK_SUCCESS) {
+            s->cur_pool_sets++;
+            prof_alloc_calls++, prof_alloc_sets++, prof3_batch_used++;
+            return set;
+        }
         s->cur_pool++;
         s->cur_pool_sets = 0;
     }
@@ -2401,6 +2510,20 @@ const char *renderer_stats(void) {
                      prof3_post / 1e6, vk_rp_prof[0] / 1e6, vk_rp_prof[1] / 1e6, vk_rp_prof[2] / 1e6, vk_rp_prof[3] / 1e6,
                      (unsigned long long)vk_rp_prof[4], (unsigned long long)vk_rp_prof[5], (unsigned long long)vk_rp_prof[6],
                      (unsigned long long)vk_rp_prof[7], (unsigned long long)prof3_batch_calls, (unsigned long long)prof3_batch_sets);
+            {
+                uint64_t bc = atomic_exchange_explicit(&prof_bar_all_calls, 0, memory_order_relaxed);
+                uint64_t bn = atomic_exchange_explicit(&prof_bar_all_ns, 0, memory_order_relaxed);
+                n = strlen(stats_text);
+                snprintf(stats_text + n, sizeof stats_text - n,
+                         " | barrier[all %llu %.1fms pass %llu skip %llu mode %s]"
+                         " setalloc[mode %d calls %llu sets %llu used %llu]",
+                         (unsigned long long)bc, bn / 1e6, (unsigned long long)prof_pass_bar_emitted,
+                         (unsigned long long)prof_pass_bar_skipped, pass_barrier_mode_get() ? "scoped" : "full",
+                         set_batch_mode_get(), (unsigned long long)prof_alloc_calls, (unsigned long long)prof_alloc_sets,
+                         (unsigned long long)prof3_batch_used);
+                prof_pass_bar_emitted = prof_pass_bar_skipped = 0;
+                prof_alloc_calls = prof_alloc_sets = prof3_batch_used = 0;
+            }
             prof3_end = prof3_bar = prof3_att = prof3_begin = prof3_post = prof3_eend = prof3_efg = 0;
             for (int i = 0; i < 6; i++) vk_rp_prof[i] = 0;
             prof3_batch_calls = prof3_batch_sets = 0;
@@ -3271,7 +3394,6 @@ static void begin_pass(void) {
     pass_rt_depth = pass_rt_normal = pass_rt_mat = NULL;
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
-        pass_fg_depth = st.rt.depth->backend;  // OHOS frame generation: the scene G-buffer's depth (copied at pass end)
         // RT-P2a: only the main scene G-buffer (full-res D32_SFLOAT depth + R8G8B8A8_UNORM normal).  BOTW also renders
         // a half-res secondary RS_SCENE pass (X8_D24_UNORM depth + B10G11R11_UFLOAT normal); that one is not the
         // image the upscaler composites, and XEG VisibleMask does not support its normal format.
@@ -3279,6 +3401,7 @@ static void begin_pass(void) {
         TexBackend *rt_n = st.rt.color[3] && st.rt.color[3]->backend ? st.rt.color[3]->backend : NULL;
         gbuf_candidate = rt_d && rt_n && rt_d->format == VK_FORMAT_D32_SFLOAT && rt_n->format == VK_FORMAT_R8G8B8A8_UNORM;
         if (gbuf_candidate) {
+            pass_fg_depth = rt_d;  // OHOS frame generation: main scene G-buffer depth (copied at pass end)
             vrs_static_rate();
             if (g_vk.vrs && vrs_rate_w > 0 && rt_d->width >= 16 && rt_d->height >= 16)
                 pass_vrs = true;
@@ -3349,7 +3472,12 @@ static void begin_pass(void) {
     static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
     if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
     extern int vk_ab(const char *what);
-    if (!no_barrier && AB("nobarrier") != 1) vk_full_barrier(cb);  // passes, copies and dispatches see each other's results
+    if (!no_barrier && AB("nobarrier") != 1) {
+        vk_pass_barrier(cb);  // passes, copies and dispatches see each other's results (full or scoped)
+        if (prof > 0) prof_pass_bar_emitted++;
+    } else if (prof > 0) {
+        prof_pass_bar_skipped++;
+    }
     if (prof) { uint64_t x_ = plat_now_ns(); prof3_bar += x_ - p3_t0; p3_t0 = x_; }
     {
         NvnTexture *t0n = st.rt.ncolor ? st.rt.color[0] : NULL;
@@ -4447,14 +4575,25 @@ static void translate_program(void *arg) {
             while (*e == '+' || *e == ',') e++;
         }
         if (hit) {
-            char path[96];  // (one file per vertex shader: an effect's fragment shader is shared by many)
+            char path[1100];  // (one file per vertex shader: an effect's fragment shader is shared by many)
+#if defined(__ANDROID__) || defined(__OHOS__)
+            char dir[1024];
+            snprintf(dir, sizeof dir, "%s/build", rt_data_root());
+            mkdir(dir, 0755);
+            snprintf(path, sizeof path, "%s/build/fs_%016llx_vs%llx.glsl", rt_data_root(),
+                     (unsigned long long)h, (unsigned long long)p->code[0]);
+#else
+            mkdir("build", 0755);
             snprintf(path, sizeof path, "build/fs_%016llx_vs%llx.glsl", (unsigned long long)h, (unsigned long long)p->code[0]);
+#endif
             FILE *f = fopen(path, "wb");
             if (f) {
                 fprintf(f, "// fragment shader %016llx (code %llx)\n%s\n// ---- vertex shader (code %llx)\n%s\n",
                         (unsigned long long)h, (unsigned long long)p->code[1], p->fi->msl, (unsigned long long)p->code[0], p->vi->msl);
                 fclose(f);
                 LOG("[shader] dumped %s\n", path);
+            } else {
+                LOG("[shader] dump failed: %s\n", path);
             }
         }
     }
@@ -12979,6 +13118,8 @@ void backend_execute(uint64_t handle) {
     compute_warm_tick();
 #endif
     PROF_T0();
+    uint64_t pt_w0 = 0, pt_c0 = 0;
+    if (perf_trace_on()) { pt_w0 = perf_trace_now_ns(); pt_c0 = perf_trace_thread_cpu_ns(); }
 #if defined(__ANDROID__) || defined(__OHOS__)
     game_pending = true;  // (renderer_fence_seq)
 #endif
@@ -13001,6 +13142,7 @@ void backend_execute(uint64_t handle) {
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
 #endif
+    if (pt_w0) perf_trace_note_cpu(PERF_CPU_TRANSLATE, perf_trace_now_ns() - pt_w0, perf_trace_thread_cpu_ns() - pt_c0);
 }
 
 // What the Vulkan side holds, for the memory mappings log (platform/android.c): on a Mali the process's large mallocs

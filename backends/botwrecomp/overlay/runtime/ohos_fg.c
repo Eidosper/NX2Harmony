@@ -20,6 +20,7 @@
 #include "vk.h"
 #include "settings.h"
 #include "ohos_fg.h"
+#include "perf_trace.h"
 
 typedef struct FG_Context_VK FG_Context_VK;
 typedef struct FG_Image_VK FG_Image_VK;
@@ -133,12 +134,55 @@ static struct {
     uint64_t fed;
     double last_t, interval;
     int generating, no_room, log_collect;
+    int armed, gate_good, gate_bad;  // FG v2 gate: only generate while the GPU has headroom
+    char gate[96];
 } FG;
 
 static double mono_s(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static int fg_force(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_FG_FORCE");
+        v = e && atoi(e) != 0;
+    }
+    return v;
+}
+
+static int fg_depth_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_FG_DEPTH");
+        v = !e || atoi(e) != 0;
+    }
+    return v;
+}
+
+static void fg_gate_set(const char *why) {
+    if (!why) why = "off";
+    if (strcmp(FG.gate, why) == 0) return;
+    snprintf(FG.gate, sizeof FG.gate, "%s", why ? why : "off");
+    LOG("[ohos-fg] gate: %s\n", FG.gate);
+    perf_trace_set_fg_gate(FG.gate);
+}
+
+static void fg_image_barrier(VkCommandBuffer cb, VkImage image, VkImageAspectFlags aspect,
+                             VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                             VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = src_stage, .srcAccessMask = src_access,
+                               .dstStageMask = dst_stage, .dstAccessMask = dst_access,
+                               .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = image, .subresourceRange = {aspect, 0, 1, 0, 1}};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+                           .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &di);
 }
 
 static void set_fail(const char *why) {
@@ -233,14 +277,16 @@ static void teardown_context(void) {
     FG.generating = 0;
     FG.no_room = 0;
     FG.log_collect = 0;
+    FG.use_scene_depth = 0;
 }
 
 static int build_context(VkExtent2D e) {
     teardown_context();
     if (!load_lib()) return 0;
-    VkExtent2D de = FG.scene_depth_valid ? FG.scene_depth_ext : e;
-    VkFormat dfmt = FG.scene_depth_valid ? FG.scene_depth_fmt : VK_FORMAT_D32_SFLOAT;
-    if (!FG.scene_depth_valid) de = e;
+    int use_scene = FG.scene_depth_valid && fg_depth_on();
+    VkExtent2D de = use_scene ? FG.scene_depth_ext : e;
+    VkFormat dfmt = use_scene ? FG.scene_depth_fmt : VK_FORMAT_D32_SFLOAT;
+    if (!use_scene) de = e;
 
     OhosFGContextDesc cd;
     memset(&cd, 0, sizeof cd);
@@ -272,9 +318,11 @@ static int build_context(VkExtent2D e) {
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!make_image(VK_FORMAT_R8G8B8A8_UNORM, e, cu, VK_IMAGE_ASPECT_COLOR_BIT,
                     &FG.in_color, &FG.in_color_mem, &FG.in_color_view)) { set_fail("create input color image failed"); teardown_context(); return 0; }
-    if (!make_image(dfmt, de, cu | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
-                    &FG.in_depth, &FG.in_depth_mem, &FG.in_depth_view)) { set_fail("create input depth image failed"); teardown_context(); return 0; }
-    FG.dummy_need_clear = !FG.scene_depth_valid || de.width != e.width || de.height != e.height;
+    if (!use_scene) {
+        if (!make_image(dfmt, de, cu | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        &FG.in_depth, &FG.in_depth_mem, &FG.in_depth_view)) { set_fail("create input depth image failed"); teardown_context(); return 0; }
+    }
+    FG.dummy_need_clear = !use_scene;
     for (int i = 0; i < FG_MAX_GEN; i++) {
         if (!make_image(VK_FORMAT_R8G8B8A8_UNORM, e, cu, VK_IMAGE_ASPECT_COLOR_BIT,
                         &FG.out_img[i], &FG.out_mem[i], &FG.out_view[i])) { set_fail("create output image failed"); teardown_context(); return 0; }
@@ -288,7 +336,9 @@ static int build_context(VkExtent2D e) {
         t->gpu_owned = true, t->uploaded = true;
     }
     FG.in_color_fg = FG.create_image(FG.ctx, FG.in_color, FG.in_color_view);
-    FG.in_depth_fg = FG.create_image(FG.ctx, FG.in_depth, FG.in_depth_view);
+    // Scene depth is registered directly from depth_copy: no second per-frame depth copy into in_depth.
+    FG.in_depth_fg = use_scene ? FG.create_image(FG.ctx, FG.depth_copy, FG.depth_copy_view)
+                               : FG.create_image(FG.ctx, FG.in_depth, FG.in_depth_view);
     FG.out_fg[0] = FG.create_image(FG.ctx, FG.out_img[0], FG.out_view[0]);
     if (!FG.in_color_fg || !FG.in_depth_fg || !FG.out_fg[0]) { set_fail("HMS_FG_CreateImage_VK returned null"); teardown_context(); return 0; }
     r = FG.activate(FG.ctx);
@@ -297,9 +347,9 @@ static int build_context(VkExtent2D e) {
     FG.color_ext = e;
     FG.depth_ext = de;
     FG.depth_fmt = dfmt;
-    FG.use_scene_depth = FG.scene_depth_valid;
+    FG.use_scene_depth = use_scene;
     LOG("[ohos-fg] context ready: color %ux%u depth %ux%u fmt %d (%s), interpolation/basic, framesInFlight=1\n",
-        e.width, e.height, de.width, de.height, (int)dfmt, FG.scene_depth_valid ? "scene G-buffer copy" : "dummy depth");
+        e.width, e.height, de.width, de.height, (int)dfmt, use_scene ? "scene G-buffer copy" : "dummy depth");
     return 1;
 }
 
@@ -307,6 +357,9 @@ static int depth_copy_ensure(VkFormat fmt, uint32_t w, uint32_t h) {
     if (FG.depth_copy && FG.scene_depth_fmt == fmt && FG.scene_depth_ext.width == w && FG.scene_depth_ext.height == h)
         return 1;
     if (FG.depth_copy) {
+        LOG("[ohos-fg] depth_copy recreate: old fmt %d %ux%u -> fmt %d %ux%u\n", (int)FG.scene_depth_fmt,
+            FG.scene_depth_ext.width, FG.scene_depth_ext.height, (int)fmt, w, h);
+        if (FG.ctx) teardown_context();  // FG holds a wrapper around depth_copy
         vkQueueWaitIdle(g_vk.queue);
         if (FG.depth_copy_view) vkDestroyImageView(g_vk.dev, FG.depth_copy_view, NULL);
         vmaDestroyImage(g_vk.vma, FG.depth_copy, FG.depth_copy_mem);
@@ -329,7 +382,8 @@ void ohos_fg_scene_depth(void *cb_arg, void *image_arg, int format, unsigned w, 
     VkCommandBuffer cb = (VkCommandBuffer)cb_arg;
     VkImage src = (VkImage)image_arg;
     VkFormat fmt = (VkFormat)format;
-    if (!fg_wanted() || !src || samples != 1 || !w || !h) return;
+    if (!fg_wanted() || !src || samples != 1 || !w || !h || !fg_depth_on()) return;
+    if (!fg_force() && !FG.armed) return;  // gate off: do not pay for the depth copy
     if (!depth_copy_ensure(fmt, w, h)) return;
     VkImageCopy r;
     memset(&r, 0, sizeof r);
@@ -337,7 +391,10 @@ void ohos_fg_scene_depth(void *cb_arg, void *image_arg, int format, unsigned w, 
     r.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     r.extent = (VkExtent3D){w, h, 1};
     vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, FG.depth_copy, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    vk_full_barrier(cb);
+    fg_image_barrier(cb, FG.depth_copy, VK_IMAGE_ASPECT_DEPTH_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     FG.scene_depth_valid = 1;
 }
 
@@ -378,40 +435,103 @@ static int mat4_inv(const float in[16], float out[16]) {
 int vk_fg_status(const char **why) {
     int on = fg_wanted();
     if (why) *why = FG.failed ? FG.reason : !on ? "off" : FG.generating ? "generating" :
-                    FG.no_room ? "no room in the display refresh" : "on, collecting frames";
-    return FG.failed ? -1 : !on ? 0 : FG.generating ? 1 : FG.no_room ? 3 : 2;
+                    FG.armed ? "armed, collecting frames" : (FG.gate[0] ? FG.gate : "off");
+    return FG.failed ? -1 : !on ? 0 : FG.generating ? 1 : FG.armed ? 2 : 0;
 }
 
 const char *vk_fg_dll_path(void) { return NULL; }
 
-int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns) {
-    *hold_ns = 0;
+// FG v2: generates a predicted frame only when the real frame has spare GPU headroom, and never reports a hold
+// duration - the game's frame is presented immediately by device.c; the predicted frame fills the next display slot.
+int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t game_dt_ns, double gpu_ms, uint64_t vsync_ns,
+                int display_timing) {
+    if (gen) *gen = NULL;
     int on = fg_wanted();
     if (!on) {
         if (FG.ctx) { teardown_context(); LOG("[ohos-fg] frame generation off\n"); }
         FG.generating = 0;
+        FG.armed = 0;
+        FG.gate_good = FG.gate_bad = 0;
+        fg_gate_set("off");
         return 0;
     }
     if (FG.failed) return 0;
     if (!load_lib()) return 0;
     if (!game || !game->image || game->aspect != VK_IMAGE_ASPECT_COLOR_BIT || game->samples > 1 ||
         !game->width || !game->height) { FG.generating = 0; return 0; }
-    VkExtent2D e = {game->width, game->height};
-    VkFormat dfmt = FG.scene_depth_valid ? FG.scene_depth_fmt : VK_FORMAT_D32_SFLOAT;
-    VkExtent2D de = FG.scene_depth_valid ? FG.scene_depth_ext : e;
-    if (!FG.ctx || FG.color_ext.width != e.width || FG.color_ext.height != e.height ||
-        FG.depth_fmt != dfmt || FG.depth_ext.width != de.width || FG.depth_ext.height != de.height ||
-        FG.use_scene_depth != FG.scene_depth_valid) {
-        if (!build_context(e)) return 0;
-        FG.last_t = 0;
+
+    uint64_t pt0 = 0, pc0 = 0;
+    if (perf_trace_on()) { pt0 = perf_trace_now_ns(); pc0 = perf_trace_thread_cpu_ns(); }
+
+    int force = fg_force();
+    double duty = -1;
+    if (gpu_ms > 0 && game_dt_ns > 0) duty = gpu_ms * 1e6 / (double)game_dt_ns;
+    else { double pd = perf_trace_gpu_duty(); if (pd >= 0) duty = pd; }
+    double vs_ms = vsync_ns ? (double)vsync_ns / 1e6 : 16.667;
+    double t_ms = game_dt_ns ? (double)game_dt_ns / 1e6 : 0;
+    int allowed = 0;
+
+    if (force) {
+        FG.armed = 1;
+        FG.gate_good = FG.gate_bad = 0;
+        fg_gate_set("forced");
+        allowed = 1;
+    } else if (!display_timing) {
+        FG.armed = 0;
+        FG.generating = 0;
+        FG.gate_good = FG.gate_bad = 0;
+        fg_gate_set("off: no display timing");
+    } else {
+        int good = duty >= 0 && duty < 0.70 && t_ms > vs_ms * 1.5 && t_ms < 50.0;
+        int bad = (duty >= 0 && duty > 0.85) || (t_ms > 0 && t_ms >= 50.0) || (t_ms > 0 && t_ms < vs_ms * 1.2);
+        if (good) { if (FG.gate_good < 100000) FG.gate_good++; FG.gate_bad = 0; }
+        else if (bad) { if (FG.gate_bad < 100000) FG.gate_bad++; FG.gate_good = 0; }
+        if (!FG.armed) {
+            if (FG.gate_good >= 60) {
+                FG.armed = 1;
+                FG.gate_good = FG.gate_bad = 0;
+                LOG("[ohos-fg] gate: armed (gpu duty %.0f%%, frame %.1f ms, vsync %.1f ms)\n",
+                    duty * 100, t_ms, vs_ms);
+                fg_gate_set("armed");
+                allowed = 1;
+            } else {
+                char msg[96];
+                if (duty < 0) snprintf(msg, sizeof msg, "waiting: GPU time unavailable");
+                else snprintf(msg, sizeof msg, "waiting: GPU duty %.0f%%, frame %.1f ms", duty * 100, t_ms);
+                fg_gate_set(msg);
+                FG.generating = 0;
+            }
+        } else if (FG.gate_bad >= 5) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "off: GPU-bound (duty %.0f%%, frame %.1f ms)", duty * 100, t_ms);
+            FG.armed = 0;
+            FG.generating = 0;
+            FG.gate_good = FG.gate_bad = 0;
+            fg_gate_set(msg);
+        } else {
+            allowed = 1;
+        }
+    }
+    if (!allowed) {
+        uint64_t cpu_ns = pt0 ? perf_trace_thread_cpu_ns() - pc0 : 0;
+        perf_trace_fg(0, 1, cpu_ns);
+        return 0;
     }
 
-    double now = mono_s();
-    if (FG.last_t > 0) {
-        double dt = now - FG.last_t;
-        if (dt > 0.001 && dt < 0.5) FG.interval = FG.interval > 0 ? FG.interval * 0.9 + dt * 0.1 : dt;
+    VkExtent2D e = {game->width, game->height};
+    int use_scene = FG.scene_depth_valid && fg_depth_on();
+    VkFormat dfmt = use_scene ? FG.scene_depth_fmt : VK_FORMAT_D32_SFLOAT;
+    VkExtent2D de = use_scene ? FG.scene_depth_ext : e;
+    if (!FG.ctx || FG.color_ext.width != e.width || FG.color_ext.height != e.height ||
+        FG.depth_fmt != dfmt || FG.depth_ext.width != de.width || FG.depth_ext.height != de.height ||
+        FG.use_scene_depth != use_scene) {
+        if (!build_context(e)) {
+            uint64_t cpu_ns = pt0 ? perf_trace_thread_cpu_ns() - pc0 : 0;
+            perf_trace_fg(0, 1, cpu_ns);
+            return 0;
+        }
+        FG.last_t = 0;
     }
-    FG.last_t = now;
 
     const VkAccessFlagBits any_access = (VkAccessFlagBits)(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     OhosFGImageSync sync_in = {any_access, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
@@ -437,40 +557,51 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t 
     }
 
     VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
-    if (FG.dummy_need_clear) {
+    if (!use_scene && FG.dummy_need_clear && FG.in_depth) {
         VkClearDepthStencilValue cv = {.depth = 1.0f, .stencil = 0};
         VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
         vkCmdClearDepthStencilImage(cb, FG.in_depth, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rng);
-        vk_full_barrier(cb);
+        fg_image_barrier(cb, FG.in_depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
         FG.dummy_need_clear = 0;
     }
-    // Copy the game's final image into the FG input color image (same size; nearest).
-    VkImageBlit blit;
-    memset(&blit, 0, sizeof blit);
-    blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = (VkOffset3D){(int32_t)e.width, (int32_t)e.height, 1};
-    blit.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[1] = (VkOffset3D){(int32_t)e.width, (int32_t)e.height, 1};
-    vkCmdBlitImage(cb, game->image, VK_IMAGE_LAYOUT_GENERAL, FG.in_color, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
-    if (FG.scene_depth_valid && FG.depth_copy) {
-        VkImageBlit db;
-        memset(&db, 0, sizeof db);
-        db.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        db.srcOffsets[1] = (VkOffset3D){(int32_t)de.width, (int32_t)de.height, 1};
-        db.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        db.dstOffsets[1] = (VkOffset3D){(int32_t)de.width, (int32_t)de.height, 1};
-        // Depth images cannot be blitted on many drivers; copy when extents match (the common case).
-        if (de.width == e.width && de.height == e.height) {
-            VkImageCopy cp;
-            memset(&cp, 0, sizeof cp);
-            cp.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-            cp.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-            cp.extent = (VkExtent3D){de.width, de.height, 1};
-            vkCmdCopyImage(cb, FG.depth_copy, VK_IMAGE_LAYOUT_GENERAL, FG.in_depth, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
-        }
+    // Scoped barriers: previous readers/writers finish before the copies; no full pipeline barrier.
+    fg_image_barrier(cb, game->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    fg_image_barrier(cb, FG.in_color, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (use_scene && FG.depth_copy) {
+        fg_image_barrier(cb, FG.depth_copy, VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
-    vk_full_barrier(cb);
+    // Copy the game's final image into the FG input color image (same size; copy when formats match).
+    if (game->format == VK_FORMAT_R8G8B8A8_UNORM) {
+        VkImageCopy cp;
+        memset(&cp, 0, sizeof cp);
+        cp.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.extent = (VkExtent3D){e.width, e.height, 1};
+        vkCmdCopyImage(cb, game->image, VK_IMAGE_LAYOUT_GENERAL, FG.in_color, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    } else {
+        VkImageBlit blit;
+        memset(&blit, 0, sizeof blit);
+        blit.srcSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = (VkOffset3D){(int32_t)e.width, (int32_t)e.height, 1};
+        blit.dstSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[1] = (VkOffset3D){(int32_t)e.width, (int32_t)e.height, 1};
+        vkCmdBlitImage(cb, game->image, VK_IMAGE_LAYOUT_GENERAL, FG.in_color, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+    }
+    fg_image_barrier(cb, FG.in_color, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
     d.vkCommandBuffer = cb;
     d.frameIdx = 0;
@@ -479,6 +610,8 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t 
     if (r == FG_COLLECTING) {
         if (!FG.log_collect++) LOG("[ohos-fg] collecting previous frames (%llu fed)\n", (unsigned long long)FG.fed);
         FG.generating = 0;
+        uint64_t cpu_ns = pt0 ? perf_trace_thread_cpu_ns() - pc0 : 0;
+        perf_trace_fg(0, 1, cpu_ns);
         return 0;
     }
     if (r != FG_OK) {
@@ -486,29 +619,31 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t 
         snprintf(why, sizeof why, "HMS_FG_Dispatch_VK=%d", r);
         set_fail(why);
         FG.generating = 0;
+        uint64_t cpu_ns = pt0 ? perf_trace_thread_cpu_ns() - pc0 : 0;
+        perf_trace_fg(0, 1, cpu_ns);
         return 0;
     }
     FG.log_collect = 0;
-    vk_full_barrier(cb);
+    fg_image_barrier(cb, FG.out_img[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 
-    double interval = FG.interval > 0 ? FG.interval : 1.0 / 30.0;
-    int ng = 1;
-    if (vsync_ns && interval * 1e9 / (double)vsync_ns < 1.8) {
-        ng = 0;
-        FG.no_room = 1;
-    } else {
-        FG.no_room = 0;
-    }
-    if (!ng) { FG.generating = 0; return 0; }
     gen[0] = &FG.out_tex[0];
-    *hold_ns = (uint64_t)(interval * 1e9 * 0.5);
-    if (!FG.generating) LOG("[ohos-fg] generating: interval %.1f ms, 1 predicted frame, vp=%s\n", interval * 1e3, FG.have_vp ? "scene" : "identity");
+    if (!FG.generating)
+        LOG("[ohos-fg] generating: frame %.1f ms, gpu %.1f ms (duty %.0f%%), 1 predicted frame, vp=%s\n",
+            t_ms, gpu_ms, duty * 100, FG.have_vp ? "scene" : "identity");
     FG.generating = 1;
     FG.frames++;
+    uint64_t cpu_ns = pt0 ? perf_trace_thread_cpu_ns() - pc0 : 0;
+    perf_trace_fg(1, 0, cpu_ns);
     return 1;
 }
 #else
 int vk_fg_status(const char **why) { if (why) *why = "not OHOS"; return -1; }
-int vk_fg_frame(void *game, void **gen, uint64_t *hold_ns, uint64_t vsync_ns) { (void)game, (void)gen, (void)vsync_ns; *hold_ns = 0; return 0; }
+int vk_fg_frame(void *game, void **gen, uint64_t game_dt_ns, double gpu_ms, uint64_t vsync_ns, int display_timing) {
+    (void)game, (void)gen, (void)game_dt_ns, (void)gpu_ms, (void)vsync_ns, (void)display_timing;
+    return 0;
+}
 const char *vk_fg_dll_path(void) { return NULL; }
 #endif

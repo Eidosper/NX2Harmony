@@ -63,6 +63,24 @@ struct Game {
   @State perfShown: boolean = false;
   @State perfText: string = '';
   private foreground: boolean = true;
+  private surfaceCtrl: XComponentController = new XComponentController();
+
+  // The native surface display area must cover the whole panel (px, relative to the XComponent). In immersive
+  // full-screen layouts ArkUI's default surface rect can stay at a smaller safe-area box; then a display-scaled
+  // swapchain is shown in only that box (top-left, large black borders) instead of being stretched to the screen.
+  private fitSurfaceRect(): void {
+    try {
+      const w: number = screenLongSide();
+      const h: number = screenShortSide();
+      if (w <= 0 || h <= 0) return;
+      this.surfaceCtrl.setXComponentSurfaceRect({ offsetX: 0, offsetY: 0, surfaceWidth: w, surfaceHeight: h });
+      const r = this.surfaceCtrl.getXComponentSurfaceRect();
+      hilog.info(0x4D47, 'NGGame', 'surface rect: %{public}s,%{public}s %{public}sx%{public}s (panel %{public}dx%{public}d)',
+        String(r.offsetX ?? 0), String(r.offsetY ?? 0), String(r.surfaceWidth), String(r.surfaceHeight), w, h);
+    } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'set surface rect: %{public}s', String(e));
+    }
+  }
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -231,6 +249,7 @@ struct Game {
     if (s.frames >= FRAMES_TO_SHOW) {   // the game draws black frames for a moment before its own screens
       if (this.bootPoll >= 0) { clearInterval(this.bootPoll); this.bootPoll = -1; }
       this.configureWindow();
+      this.fitSurfaceRect();
       this.getUIContext().animateTo({ duration: 450, curve: Curve.EaseOut }, () => { this.loading = false; });
       this.focusGameSoon();
     }
@@ -288,7 +307,9 @@ struct Game {
 
   onPageShow(): void {
     this.foreground = true;
-    this.configureWindow();
+    // Don't call configureWindow() again here: it runs after the XComponent surface exists, and re-applying
+    // setWindowLayoutFullScreen() at that point makes ArkUI re-layout the live surface to a smaller safe-area box
+    // (top-left 2124x1488 on the 3184x2232 panel) instead of the full screen. BOTW's page doesn't re-apply it either.
     totk.setForeground(true);
     this.focusGameSoon();
   }
@@ -350,10 +371,11 @@ struct Game {
 
   build() {
     Stack() {
-      XComponent({ id: 'SDL_XComponent', type: XComponentType.SURFACE, libraryname: 'SDL3' })
+      XComponent({ id: 'SDL_XComponent', type: XComponentType.SURFACE, libraryname: 'SDL3', controller: this.surfaceCtrl })
         .id(GAME_SURFACE_ID)
         .width('100%')
         .height('100%')
+        .onLoad(() => { this.fitSurfaceRect(); })
         .focusable(true)
         .defaultFocus(true)
         .onBlur(() => {
@@ -526,10 +548,10 @@ struct Game {
     .width('100%')
     .height('100%')
     .backgroundColor(Color.Black)
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .onAreaChange((_old: Area, area: Area) => {
       this.areaWidth = Number(area.width);
       this.areaHeight = Number(area.height);
+      this.fitSurfaceRect();
     })
   }
 }

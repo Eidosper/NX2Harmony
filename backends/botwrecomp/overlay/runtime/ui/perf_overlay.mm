@@ -39,6 +39,8 @@ const char *vk_driver_badge(const char **full);  // vulkan/device.c: "TURNIP"...
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
 uint64_t renderer_present_count(void);  // vulkan/device.c: the game's frames
 int vk_fg_status(const char **why);     // vulkan/lsfg/lsfg_present.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
+int vk_vrs_mode(void);                  // vulkan/exec.c: 1 when VRS is active (LARECOMP_VRS)
+int vk_bg_compile_busy(void);           // vulkan/exec.c: 1 while background shader/pipeline compile or prewarm runs
 bool framepace_on(void);                // hle/framepace.c: the frame pacer runs the game (else its own 30)
 int framepace_target(void);             // hle/framepace.c: the frame rate aimed at now (0: no limit)
 uint64_t vk_frame_counter(void);        // vulkan/device.c: the window's presents of game frames
@@ -350,9 +352,12 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     else strcpy(res, "--");
 
     bool rt_on = ohos_rt_effective() != 0;
-    char rt_line[24];
-    snprintf(rt_line, sizeof rt_line, "RayTrace %s", rt_on ? "ON" : "OFF");
-    uint32_t rt_col = rt_on ? 0xFF8DFF9C : (ohos_rt_requested() && ohos_rt_hw_supported() ? 0xFFFF9F43 : 0xFF92A5BC);
+    bool vrs_on = vk_vrs_mode() != 0;
+    uint32_t rt_col = 0xFF8DFF9C;
+    char res_line[128];
+    int rn = snprintf(res_line, sizeof res_line, "%s", res);
+    if (rt_on && rn > 0 && rn < (int)sizeof res_line) rn += snprintf(res_line + rn, sizeof res_line - rn, " | RayTrace");
+    if (vrs_on && rn > 0 && rn < (int)sizeof res_line) rn += snprintf(res_line + rn, sizeof res_line - rn, " | VRS");
     font = g_overlay_font ? g_overlay_font : ImGui::GetFont();
     uint32_t fcol = fps_color(fps, 0xFF6DE6EF);
     // 简洁模式：横向单行，每项按最宽读数预留宽度，关闭的项直接省略
@@ -362,7 +367,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     const uint32_t ccol[8] = {fcol, 0xFFFFFFFF, 0xFFFFCE78, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477, 0xFF8FE3F2, rt_col};
     const int cbit[8] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_LOW1, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY, -1, -1};
     const char *widest[8] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "1% LOW 88.8", "RAM 8888 MB", "SoC 88.8\xc2\xb0",
-                             "BAT 88.8\xc2\xb0", "RES 8888x8888>8888x8888", "RayTrace OFF"};
+                             "BAT 88.8\xc2\xb0", "8888x8888>8888x8888 | RayTrace | VRS", ""};
     char low1s[24];
     snprintf(low1s, sizeof low1s, "1%% LOW %s", number(a, low1v));
     snprintf(cs[0], sizeof cs[0], "%s", f);
@@ -371,8 +376,8 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     snprintf(cs[3], sizeof cs[3], "RAM %s", ram);
     snprintf(cs[4], sizeof cs[4], "SoC %s\xc2\xb0", number(a, soc));
     snprintf(cs[5], sizeof cs[5], "BAT %s\xc2\xb0", number(a, bat));
-    snprintf(cs[6], sizeof cs[6], "RES %s", res);
-    snprintf(cs[7], sizeof cs[7], "%s", rt_line);
+    snprintf(cs[6], sizeof cs[6], "%s", res_line);
+    cs[7][0] = 0;
 
     const char *hdr_tag = ohos_hdr_short();
     const char *hdr_detail = ohos_hdr_detail();
@@ -386,6 +391,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         int shown_items = 0;
         for (int i = 0; i < 8; i++) {
             cw[i] = 0;
+            if (!cs[i][0]) continue;
             if (cbit[i] >= 0 && !(items & cbit[i])) continue;
             cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
             cx += cw[i] + (shown_items ? CGAP : 0);
@@ -426,6 +432,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         float x = 14;
         bool first = true;
         for (int i = 0; i < 8; i++) {
+            if (!cs[i][0]) continue;
             if (cbit[i] >= 0 && !(items & cbit[i])) continue;
             if (!first) rect(x - CGAP * 0.5f, 8, x - CGAP * 0.5f + 0.7f, H - 8, 0, 0x335E8AA8);
             text(cs[i], x, 22, csz[i], ccol[i]);
@@ -450,16 +457,18 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         }
         text_fit(gpu[0] ? gpu : "GPU", 14, 34, 11.5f, 0xFFFFFFFF, 192);
         {
-            char rl[48];
-            snprintf(rl, sizeof rl, "RES %s", res);
-            text_fit(rl, 14, 46.5f, 8.5f, 0xFF8FE3F2, 192);
-            float rx = 14 + fminf(text_w(rl, 8.5f) + 6, 132);
-            text_fit(rt_line, rx, 46.5f, 7.6f, rt_col, 204 - rx);
+            // 分辨率 | RayTrace | VRS：光追和 VRS 开启才显示（无 ON/OFF 字样）
+            text_fit(res_line, 14, 46.5f, 8.5f, rt_on || vrs_on ? 0xFF8DFF9C : 0xFF8FE3F2, 192);
         }
-        text_fit(hdr_detail && hdr_detail[0] ? hdr_detail : "HDR OFF (SDR)", 14, 60, 8.5f, hdr_col, 192);
+        if (ohos_hdr_should_encode())
+            text_fit(hdr_detail && hdr_detail[0] ? hdr_detail : "HDR", 14, 60, 8.5f, hdr_col, 192);
         rect(216, 10, 216.7f, H - 10, 0, 0x335E8AA8);
         // 帧率区
         text("FRAME RATE", 228, 16, 8, 0xFF92A5BC);
+        if (vk_bg_compile_busy()) {
+            float cwidth = text_w("COMPILE", 7.2f);
+            text("COMPILE", 342 - cwidth - 2, 16, 7.2f, 0xFFFFB454);
+        }
         char fa[16], msa[16], lwa[16], msline[72];
         number(fa, fps);
         float fw = text_w(fa, 22);

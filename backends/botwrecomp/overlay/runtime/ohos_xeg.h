@@ -13,6 +13,8 @@ void ohos_xeg_probe(void *vk_physical_device);
 
 // Set by ohos_xeg_probe() when HMS_XEG_EnumerateDeviceExtensionProperties() reported XEG_spatial_upscale.
 bool ohos_xeg_has_spatial_upscale(void);
+// True when HMS_XEG_EnumerateDeviceExtensionProperties() reported XEG_adaptive_vrs.
+bool ohos_xeg_has_adaptive_vrs(void);
 
 // True only when Vulkan reported all three ray-tracing extensions AND their feature bits are enabled
 // (VK_KHR_ray_query + VK_KHR_acceleration_structure + VK_KHR_ray_tracing_pipeline).

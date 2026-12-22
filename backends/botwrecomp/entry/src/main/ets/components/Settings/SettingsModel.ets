@@ -10,7 +10,7 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { loadXegStats, xegSpatialReady, xegFrameGenReady, xegRayTracingReady } from '../../diagnostics/XegStats';
 
 // Phones (including foldables such as the 3K+ tri-fold) only offer the meaningful output choices: full-screen auto
-// (composed at up to 1080p and scaled to fit by the present pass), 1/2 native, and 4K under 画质预览. Fixed 540p–2K
+// (composed at the scene's maximum resolution and scaled to fit by the present pass), 1/2 native, and 4K under 画质预览. Fixed 540p–2K
 // output scales stay available on HarmonyOS PC/2-in-1.
 export function isPhoneDevice(): boolean {
   try {
@@ -126,7 +126,7 @@ export const OPTIONS: SettingOption[] = [
       new Choice('1440', '2K（2560×1440，仅 PC）'), new Choice('1080', '1080p（1920×1080，仅 PC）'),
       new Choice('900', '900p（1600×900，仅 PC）'), new Choice('720', '720p（1280×720，仅 PC）'),
       new Choice('540', '540p（960×540，仅 PC）')],
-    '最终上屏图像（场景 + HUD）的大小。自动档以「渲染最高分辨率」作为最终合成上限并封顶 1080p（例如最高 720p→720p、900p→900p、1080p 及以上→1080p；1/2 本机按实际半分辨率），再由上屏 pass 贴合窗口/屏幕放大；动态分辨率下降时合成与 HUD 保持在最高分辨率，不随动态抖动，也不会在 3K 三折叠上以原生 1791 行跑 FXAA/超分/调色等全屏 pass；手机/折叠屏只保留三个有意义的选项：全屏自动（跟随最高渲染分辨率）、1/2 本机（半分辨率）、4K（仅画质预览）；固定 540p–2K 窗口档位仅鸿蒙 PC/2-in-1 显示。3D 场景的渲染分辨率在「最高分辨率」里单独设置，与本项独立'),
+    '最终上屏图像（场景 + HUD）的大小。自动档跟随「渲染最高分辨率」合成（例如最高 720p→720p、900p→900p、1080p→1080p、2K→2K；1/2 本机按实际半分辨率），再由上屏 pass 贴合窗口/屏幕放大；动态分辨率下降时合成与 HUD 保持在最高分辨率，不随动态抖动，也不会在 3K 三折叠上以原生 1791 行跑 FXAA/超分/调色等全屏 pass；手机/折叠屏只保留三个有意义的选项：全屏自动（跟随最高渲染分辨率）、1/2 本机（半分辨率）、4K（仅画质预览）；固定 540p–2K 窗口档位仅鸿蒙 PC/2-in-1 显示。3D 场景的渲染分辨率在「最高分辨率」里单独设置，与本项独立'),
   new SettingOption('core_turns', '性能', '核心轮转调度（实验）', 'off',
     [new Choice('on', '开'), new Choice('off', '关')],
     '模拟器核心 0–2 线程轮流执行的实验开关；默认关闭，开启会显著拖慢读档与场景加载，仅用于排查帧调度'),
@@ -591,7 +591,7 @@ export class BotwSettings {
     // Keep the upstream runtime keys in their own supported vocabulary so other consumers stay happy.
     const out = this.get('output');
     // Auto stays upstream Auto: the OHOS output_scale path and display-scaled swapchain both follow the launcher's
-    // render_max_height ("跟随渲染最高分辨率", capped to 1080 lines). 1440/2160/half are sized by the same path.
+    // render_max_height ("跟随渲染最高分辨率", 720p/900p/1080p/2K/4K preview). 1440/2160/half are sized by the same path.
     const outRuntime = out === 'auto' || out === '1440' || out === '2160' || out === 'half' ? 'auto' : out;
     return [
       'frame_rate = ' + this.get('frame_rate'),

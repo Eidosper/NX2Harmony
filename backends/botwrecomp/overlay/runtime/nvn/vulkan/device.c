@@ -653,6 +653,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -663,6 +665,7 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
     QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
+    QUERY_OPTIONAL(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, vrs_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
     // RT-P0: query Vulkan ray tracing features only when the user asked for RT.  Nothing RT is enabled on
@@ -735,6 +738,26 @@ static void create_device(void) {
 #endif
     if (hdr_use_meta) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     if (hdr_use_vivid) ext[n_ext++] = VK_HUAWEI_HDR_VIVID_EXTENSION_NAME;
+    {
+        const char *ve = getenv("LARECOMP_VRS");
+        bool want = ve && *ve && strcmp(ve, "0") != 0 && strcasecmp(ve, "off") != 0;
+        bool have = has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        g_vk.vrs = want && have;
+        if (want)
+            LOG("[vrs] LARECOMP_VRS=%s: VK_KHR_fragment_shading_rate %s\n", ve, have ? "listed" : "missing");
+        if (g_vk.vrs) ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+    }
+    {   // G-buffer pass pruning: LOAD_OP_DONT_CARE + STORE_OP_NONE for colour slots a pass never writes.
+        const char *ls = has_ext(ep, ne, VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME) ? VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME :
+                         has_ext(ep, ne, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) ? VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME : NULL;
+        g_vk.load_store_none = ls && !env_on("LARECOMP_NO_LOAD_STORE_OP_NONE");
+        if (g_vk.load_store_none) {
+            ext[n_ext++] = ls;
+            LOG("[vk] load/store op none: enabled (%s)\n", ls);
+        } else {
+            LOG("[vk] load/store op none: %s\n", ls ? "disabled by LARECOMP_NO_LOAD_STORE_OP_NONE" : "not listed");
+        }
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (rt_dev_want) {  // RT-P0: only when the user asked and every RT extension/feature is present
         ext[n_ext++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
@@ -905,6 +928,14 @@ static void create_device(void) {
     }
 #endif
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
+    if (getenv("LARECOMP_VRS") && *getenv("LARECOMP_VRS")) {
+        bool pipe = vrs_have.pipelineFragmentShadingRate != VK_FALSE;
+        bool att = vrs_have.attachmentFragmentShadingRate != VK_FALSE;
+        g_vk.vrs = g_vk.vrs && pipe;
+        g_vk.vrs_attach = g_vk.vrs && att;
+        LOG("[vrs] fragment shading rate: pipeline=%u attachment=%u -> %s%s\n", pipe, att,
+            g_vk.vrs ? "enabled" : "disabled", g_vk.vrs_attach ? " (+attachment)" : "");
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (g_vk.api < VK_API_VERSION_1_3) {
         h13.dynamicRendering = dr_ext_ok && q_dr.dynamicRendering;
@@ -994,6 +1025,12 @@ static void create_device(void) {
                                             .shaderDemoteToHelperInvocation = VK_TRUE, .shaderTerminateInvocation = VK_TRUE,
                                             .maintenance4 = VK_TRUE,
                                             .pNext = g_vk.custom_border ? (void *)&cbc : g_vk.divisor ? (void *)&div : NULL};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR e_vrs = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+        .pipelineFragmentShadingRate = g_vk.vrs ? VK_TRUE : VK_FALSE,
+        .primitiveFragmentShadingRate = VK_FALSE,
+        .attachmentFragmentShadingRate = g_vk.vrs_attach ? VK_TRUE : VK_FALSE};
+    if (g_vk.vrs) { e_vrs.pNext = f13.pNext; f13.pNext = &e_vrs; }
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .timelineSemaphore = VK_TRUE, .shaderInt8 = VK_TRUE, .samplerMirrorClampToEdge = VK_TRUE,
                                             .uniformAndStorageBuffer8BitAccess = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,

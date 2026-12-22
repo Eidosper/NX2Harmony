@@ -166,10 +166,10 @@ static void rebuild_detail(void) {
         const char *mode = g_active == OHOS_HDR_MODE_VIVID ? "VIVID" : "HDR10";
         int cmax = ohos_hdr_content_max_nits();
         if (g_vivid_downgraded)
-            snprintf(g_detail_base, sizeof g_detail_base, "HDR %s ON (Vivid n/a) | %s/%s | %dnit/%dmax | panel:%s", mode, fmt, cs,
+            snprintf(g_detail_base, sizeof g_detail_base, "HDR %s (Vivid n/a) | %s/%s | %dnit/%dmax | panel:%s", mode, fmt, cs,
                      g_white_nits, cmax, panel);
         else
-            snprintf(g_detail_base, sizeof g_detail_base, "HDR %s ON | %s/%s | %dnit/%dmax | panel:%s", mode, fmt, cs, g_white_nits,
+            snprintf(g_detail_base, sizeof g_detail_base, "HDR %s | %s/%s | %dnit/%dmax | panel:%s", mode, fmt, cs, g_white_nits,
                      cmax, panel);
         snprintf(g_short, sizeof g_short, "%s", g_active == OHOS_HDR_MODE_VIVID ? "VIVID" : "HDR10");
     } else {

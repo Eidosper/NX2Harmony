@@ -345,7 +345,12 @@ def patch_settings_ohos(path: pathlib.Path) -> None:
                'n == 1080 || n == 900 || n == 720 || n == 540 ? n : 0;')
     new_out = ('            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : '
                'n == 2160 || n == 1440 || n == 1080 || n == 900 || n == 720 || n == 540 ? n : 0;')
-    for label, old, new in (("host_language", old_lang, new_lang), ("output lines", old_out, new_out)):
+    # OHOS default: let the display compositor scale the final image to screen instead of a GPU pass at the
+    # physical screen resolution (cuts the present/HDR compose fill cost on 10:7 3184x2232 panels).
+    old_display = "    .out_display = false,"
+    new_display = "    .out_display = true,   // OHOS default: compositor scales the final image (output_scaling=gpu reverts)"
+    for label, old, new in (("host_language", old_lang, new_lang), ("output lines", old_out, new_out),
+                            ("out_display default", old_display, new_display)):
         if old not in raw:
             raise SystemExit(f"settings.c OHOS patch pattern not found: {label} (upstream changed?)")
         raw = raw.replace(old, new, 1)
@@ -574,6 +579,211 @@ def patch_device_heap_ohos(path: pathlib.Path) -> None:
             raise SystemExit(f"device.c heap OHOS patch pattern not found: {label} (upstream changed?)")
         raw = raw.replace(old, new, 1)
     path.write_text(raw, encoding="utf-8", errors="surrogateescape")
+
+
+def patch_perf_ohos(out: pathlib.Path) -> None:
+    """OHOS performance patches (2026-12-22):
+
+    1. Display-compositor scaling (settings.out_display, default on OHOS): shrink the swapchain to the final
+       image's size while preserving the window aspect, then let the compositor scale it to the panel. On the
+       10:7 3184x2232 screen a 1080-line output becomes 1920x1346 (16:9 box 1920x1080 + bars) instead of running
+       the present + HDR compose passes over 7.1 MP; 720p becomes 1280x898.
+    2. Maleoon auto in-place feedback reads: include Huawei vendor 0x19E5 in vk_inplace_auto() and the automatic
+       resolve_feedback condition. Upstream enables it for ARM Mali (0x13B5) after shrine feedback copies were
+       killing tile GPUs; Maleoon is also tile-based. Still selectable on the Settings page (auto/on/off).
+    """
+    dp = out / "runtime" / "nvn" / "vulkan" / "device.c"
+    raw = dp.read_text(encoding="utf-8", errors="surrogateescape")
+
+    old_anchor = "#ifdef __OHOS__\nstatic bool g_hdr_compose;\n"
+    helper = '''#ifdef __OHOS__
+// OHOS display scaling (g_settings.out_display / output_scaling=display): shrink the swapchain to the final
+// image's size and let the compositor upscale it to the panel. Keeps the window aspect ratio so the compositor
+// never stretches the picture; on a 10:7 3184x2232 panel a 1080-line 16:9 output becomes 1920x1346 (content box
+// 1920x1080 + bars), while reshape/fill output caps the full-window canvas height at out_lines.
+static void ohos_swap_size(int *w, int *h) {
+    const int full_w = *w, full_h = *h;
+    if (full_w <= 0 || full_h <= 0 || full_w < full_h || !g_settings.out_display) return;
+    extern bool vk_low_ram(void);
+    int out_lines = g_settings.out_lines == OUT_AUTO ? (vk_low_ram() ? 720 : 1080) : g_settings.out_lines;
+    if (out_lines <= 0) return;
+    double shape = ((double)full_w / (double)full_h) / (16.0 / 9.0);
+    extern bool widescreen_allowed(void);
+    extern bool widescreen_tall_shape(double shape);
+    bool reshape = (widescreen_allowed() && (shape > 1.005 || widescreen_tall_shape(shape))) ||
+                   g_settings.aspect == ASPECT_STRETCH;
+    int th;
+    if (reshape) {
+        if (out_lines >= full_h) return;
+        th = out_lines;  // output_scale caps the full-window canvas height at out_lines
+    } else {
+        double fit = fmin((double)full_w / 1920.0, (double)full_h / 1080.0);
+        double box_h = 1080.0 * fit;  // 16:9 picture box height in window pixels
+        if (out_lines >= box_h) return;
+        th = (int)lround((double)full_h * ((double)out_lines / box_h));
+    }
+    if (th <= 0 || th >= full_h) return;
+    int tw = (int)(((int64_t)full_w * th / full_h) & ~(int64_t)1);
+    th &= ~1;
+    if (tw < 2 || th < 2) return;
+    static int logged_w, logged_h;
+    if (tw != logged_w || th != logged_h) {
+        logged_w = tw, logged_h = th;
+        LOG("[vk] display scaling: swapchain %dx%d (window %dx%d, out_lines %d, %s)\\n",
+            tw, th, full_w, full_h, out_lines, reshape ? "reshape/fill" : "16:9 box");
+    }
+    *w = tw;
+    *h = th;
+}
+#endif
+
+'''
+    if raw.count(old_anchor) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: g_hdr_compose anchor count {raw.count(old_anchor)} != 1")
+    raw = raw.replace(old_anchor, helper + old_anchor, 1)
+
+    # BOTW's OHOS path goes through vk_backend_swapchain_usage()/vk_backend_composite_alpha() (the same branch as
+    # Android). TOTK upstream only does that for __ANDROID__; on OHOS it asks for TRANSFER_DST unconditionally and
+    # forces OPAQUE alpha even if the surface doesn't advertise them. Request only supported usage/alpha on OHOS too.
+    old_usage = (
+        "#ifdef __ANDROID__  // (only the usages and composition the surface supports: drivers differ)\n"
+    )
+    new_usage = (
+        "#if defined(__ANDROID__) || defined(__OHOS__)  // (only the usages and composition the surface supports: drivers differ)\n"
+    )
+    if raw.count(old_usage) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: swapchain usage anchor count {raw.count(old_usage)} != 1")
+    raw = raw.replace(old_usage, new_usage, 1)
+
+    old_sc = (
+        "#ifdef __OHOS__\n"
+        "    int osw = w, osh = h;\n"
+        "    if (osw < osh) { int t = osw; osw = osh; osh = t; }\n"
+        "    VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)osw, (uint32_t)osh};\n"
+        "    if (ext.width < ext.height) ext = (VkExtent2D){(uint32_t)osw, (uint32_t)osh};\n"
+        "    VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;\n")
+    new_sc = (
+        "#ifdef __OHOS__\n"
+        "    int osw = w, osh = h;\n"
+        "    if (osw < osh) { int t = osw; osw = osh; osh = t; }\n"
+        "    int cw = osw, ch = osh;\n"
+        "    ohos_swap_size(&cw, &ch);\n"
+        "    VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)osw, (uint32_t)osh};\n"
+        "    if (ext.width < ext.height) ext = (VkExtent2D){(uint32_t)osw, (uint32_t)osh};\n"
+        "    if (cw != osw || ch != osh) ext = (VkExtent2D){(uint32_t)cw, (uint32_t)ch};\n"
+        "    VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;\n")
+    if raw.count(old_sc) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: OHOS swapchain branch count {raw.count(old_sc)} != 1")
+    raw = raw.replace(old_sc, new_sc, 1)
+
+    old_begin = (
+        "#else\n"
+        "    int sw = w, sh = h;\n"
+        "    bool b_flip = false;\n"
+        "#endif\n"
+        "    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)\n")
+    new_begin = (
+        "#else\n"
+        "    int sw = w, sh = h;\n"
+        "#ifdef __OHOS__\n"
+        "    ohos_swap_size(&sw, &sh);\n"
+        "#endif\n"
+        "    bool b_flip = false;\n"
+        "#endif\n"
+        "    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)\n")
+    if raw.count(old_begin) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: vk_frame_begin swap_size anchor count {raw.count(old_begin)} != 1")
+    raw = raw.replace(old_begin, new_begin, 1)
+
+    old_swap_k = (
+        "#ifdef __ANDROID__\n"
+        "        // (LARECOMP_SWAP_H: the game's sizes from the window's own, as without it - only where the image goes is scaled\n")
+    new_swap_k = (
+        "#if defined(__ANDROID__) || defined(__OHOS__)\n"
+        "        // (LARECOMP_SWAP_H / OHOS out_display: the game's sizes from the window's own, scaled to the smaller swapchain)\n")
+    if raw.count(old_swap_k) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: present swap_k anchor count {raw.count(old_swap_k)} != 1")
+    raw = raw.replace(old_swap_k, new_swap_k, 1)
+
+    old_auto = "bool vk_inplace_auto(void) { return vk_adreno_7xx_8xx(g_vk.props.deviceName) || g_vk.props.vendorID == 0x13B5; }"
+    new_auto = (
+        "bool vk_inplace_auto(void) {\n"
+        "    // OHOS Maleoon (0x19E5): tile-based GPU like ARM Mali (#73); opt out from Settings feedback_inplace=off.\n"
+        "    return vk_adreno_7xx_8xx(g_vk.props.deviceName) || g_vk.props.vendorID == 0x13B5 ||\n"
+        "           g_vk.props.vendorID == 0x19E5;\n"
+        "}"
+    )
+    if raw.count(old_auto) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: vk_inplace_auto anchor count {raw.count(old_auto)} != 1")
+    raw = raw.replace(old_auto, new_auto, 1)
+
+    # BOTW creates the OHOS window with SDL_WINDOW_FULLSCREEN already set; TOTK's upstream only sets it on Android.
+    # With the flag SDL sizes the window from the display bounds and runs SDL_SetWindowFullscreen during creation
+    # (while the window is still hidden), which is the path whose surface geometry BOTW's display scaling relies on.
+    old_flags = (
+        "#ifdef __ANDROID__\n"
+        "    wflags |= SDL_WINDOW_FULLSCREEN;  // (immersive: no system bars)\n"
+        "#endif\n"
+    )
+    new_flags = (
+        "#if defined(__ANDROID__) || defined(__OHOS__)\n"
+        "    wflags |= SDL_WINDOW_FULLSCREEN;  // (immersive: no system bars)\n"
+        "#endif\n"
+    )
+    if raw.count(old_flags) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: fullscreen wflags anchor count {raw.count(old_flags)} != 1")
+    raw = raw.replace(old_flags, new_flags, 1)
+
+    old_fs = (
+        "#ifdef __ANDROID__\n"
+        "    SDL_SetWindowFullscreen(window, true);  // (always: the whole screen, system bars hidden)\n"
+    )
+    new_fs = (
+        "#if defined(__ANDROID__) || defined(__OHOS__)\n"
+        "    // OHOS must use SDL's own full-screen window path (like BOTW): without it SDL's native window keeps a\n"
+        "    // smaller buffer geometry, and after the swapchain is shrunk for display scaling the surface is shown\n"
+        "    // only in a top-left box instead of stretching to the panel.\n"
+        "    SDL_SetWindowFullscreen(window, true);  // (always: the whole screen, system bars hidden)\n"
+    )
+    if raw.count(old_fs) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: fullscreen anchor count {raw.count(old_fs)} != 1")
+    raw = raw.replace(old_fs, new_fs, 1)
+
+    # Periodic single-frame GPU profile for automated captures: instead of needing to know the absolute frame number
+    # (title/loading time varies), LARECOMP_GPUPROF_EVERY=<frames> profiles one steady frame every N frames after
+    # LARECOMP_GPUPROF_FROM (default 300), at most LARECOMP_GPUPROF_MAX (default 8). Logs use the existing [gpuprof].
+    old_gp = '        const char *e = getenv("LARECOMP_GPUPROF_AT");\n'
+    new_gp = (
+        '        {   // OHOS perf suite: periodic [gpuprof] capture (LARECOMP_GPUPROF_EVERY/FROM/MAX)\n'
+        '            static long gp_every, gp_from, gp_max, gp_n;\n'
+        '            static bool gp_init;\n'
+        '            if (!gp_init) {\n'
+        '                gp_init = true;\n'
+        '                gp_every = getenv("LARECOMP_GPUPROF_EVERY") ? atol(getenv("LARECOMP_GPUPROF_EVERY")) : 0;\n'
+        '                gp_from = getenv("LARECOMP_GPUPROF_FROM") ? atol(getenv("LARECOMP_GPUPROF_FROM")) : 300;\n'
+        '                gp_max = getenv("LARECOMP_GPUPROF_MAX") ? atol(getenv("LARECOMP_GPUPROF_MAX")) : 8;\n'
+        '            }\n'
+        '            if (gp_every > 0 && gp_from >= 0 && gp_n < gp_max && total_frames >= (uint64_t)gp_from &&\n'
+        '                ((total_frames - (uint64_t)gp_from) % (uint64_t)gp_every) == 0) {\n'
+        '                g_gpuprof_frame = true;\n'
+        '                gp_n++;\n'
+        '            }\n'
+        '        }\n'
+        '        const char *e = getenv("LARECOMP_GPUPROF_AT");\n'
+    )
+    if raw.count(old_gp) != 1:
+        raise SystemExit(f"device.c perf OHOS patch: gpuprof anchor count {raw.count(old_gp)} != 1")
+    raw = raw.replace(old_gp, new_gp, 1)
+    dp.write_text(raw, encoding="utf-8", errors="surrogateescape")
+
+    ep = out / "runtime" / "nvn" / "vulkan" / "exec.c"
+    raw = ep.read_text(encoding="utf-8", errors="surrogateescape")
+    old_inplace = "                                    (vk_driver_is_turnip() || g_vk.props.vendorID == 0x13B5));"
+    new_inplace = "                                    (vk_driver_is_turnip() || g_vk.props.vendorID == 0x13B5 || g_vk.props.vendorID == 0x19E5));"
+    if raw.count(old_inplace) != 1:
+        raise SystemExit(f"exec.c perf OHOS patch: inplace auto anchor count {raw.count(old_inplace)} != 1")
+    raw = raw.replace(old_inplace, new_inplace, 1)
+    ep.write_text(raw, encoding="utf-8", errors="surrogateescape")
 
 
 def patch_kernel_pin_ohos(path: pathlib.Path) -> None:
@@ -1427,6 +1637,7 @@ def main():
     patch_hdr_ohos(out)
     patch_lut_ohos(out)
     patch_fg_ohos(out)
+    patch_perf_ohos(out)
     patch_objects_ohos(out / "runtime" / "nvn" / "objects.c")
     # textures.c is now fully widened via WIDEN_FILES (BC decode enabled on OHOS), so patch_textures_ohos is obsolete.
     patch_input_ohos(out / "runtime" / "hle" / "input.c")

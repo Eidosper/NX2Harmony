@@ -2959,10 +2959,193 @@ static bool no_chunks_now(void) {
     extern bool framepace_in_menu(void);
     return !keep && framepace_in_menu();
 }
+static bool pass_vrs;  // this pass draws with a coarse fragment shading rate (LARECOMP_VRS static test, or XEG adaptive)
+static int vrs_rate_w = -1, vrs_rate_h = 1;
+static void vrs_static_rate(void) {
+    if (vrs_rate_w >= 0) return;
+    vrs_rate_w = 0, vrs_rate_h = 1;
+    const char *e = getenv("LARECOMP_VRS");
+    if (!e || !*e || !strcmp(e, "0") || !strcasecmp(e, "off") || !strcasecmp(e, "adaptive")) return;
+    if (!strcmp(e, "2") || !strcasecmp(e, "2x2")) vrs_rate_w = 2, vrs_rate_h = 2;
+    else if (!strcmp(e, "1x2") || !strcmp(e, "12")) vrs_rate_w = 1, vrs_rate_h = 2;
+    else if (!strcmp(e, "2x1") || !strcmp(e, "21")) vrs_rate_w = 2, vrs_rate_h = 1;
+    else if (!strcmp(e, "4") || !strcasecmp(e, "4x4")) vrs_rate_w = 4, vrs_rate_h = 4;
+    else vrs_rate_w = 2, vrs_rate_h = 2;
+    if (vrs_rate_w > 1 || vrs_rate_h > 1)
+        LOG("[vrs] static fragment shading rate %dx%d requested (LARECOMP_VRS=%s)\n", vrs_rate_w, vrs_rate_h, e);
+}
+// Overlay (perf_overlay.mm): 1 when VRS is actually active (extension enabled and a non-1x1 rate selected).
+int vk_vrs_mode(void) { return g_vk.vrs && (vrs_rate_w > 1 || vrs_rate_h > 1) ? 1 : 0; }
+
+// ===================== G-buffer pass pruning (LARECOMP_GBUF_PRUNE / LARECOMP_GBUF_OPT) =====================
+// Main-scene G-buffer passes (13 per frame) reload and always store all 4 colour targets even when a pass's draws
+// never write one of them. Inspect the upcoming commands of the pass and, if every draw's fragment-output mask is
+// known, give untouched slots DONT_CARE/NONE (or leave them unbound with LARECOMP_GBUF_NULL=1). The mask cache is
+// filled as draws execute, so the first frame is baseline and later frames can prune; an unknown program or an op we
+// cannot classify simply keeps the pass at baseline.
+typedef struct { const NvnProgram *np; uint64_t fs_code; uint32_t out_mask; uint8_t state; } GbufProgMask;
+#define GBUF_PM_SLOTS 4096
+static GbufProgMask gbuf_pm[GBUF_PM_SLOTS];
+static uint64_t gb_prune_passes, gb_prune_slots, gb_prune_unknown, gb_prune_logs;
+
+static int gbuf_opt_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_GBUF_OPT"); on = e && *e ? atoi(e) != 0 : 0; }
+    return on;
+}
+static bool gbuf_prune_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_GBUF_PRUNE"); on = e && *e ? atoi(e) != 0 : gbuf_opt_on(); }
+    return on;
+}
+static bool gbuf_null_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_GBUF_NULL"); on = e && *e ? atoi(e) != 0 : 0; }
+    return on;
+}
+static bool gbuf_log_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_GBUF_LOG") != NULL;
+    return on;
+}
+static bool gbuf_snap_fuse_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_GBUF_SNAP_FUSE"); on = e && *e ? atoi(e) != 0 : gbuf_opt_on(); }
+    return on;
+}
+static unsigned gbuf_pm_slot(const NvnProgram *np, uint64_t fs_code) {
+    uint64_t h = (uint64_t)(uintptr_t)np * 0x9E3779B97F4A7C15ull ^ fs_code * 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+    return (unsigned)h & (GBUF_PM_SLOTS - 1);
+}
+static void gbuf_pm_put(const NvnProgram *np, uint64_t fs_code, uint32_t out_mask) {
+    if (!np || !fs_code) return;
+    unsigned i = gbuf_pm_slot(np, fs_code);
+    for (int n = 0; n < 64; n++) {
+        GbufProgMask *e = &gbuf_pm[(i + n) & (GBUF_PM_SLOTS - 1)];
+        uint8_t st_ = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
+        if (st_ == 1 && e->np == np && e->fs_code == fs_code) {
+            if (e->out_mask != out_mask) __atomic_store_n(&e->state, 2, __ATOMIC_RELEASE);  // variant disagreement: never prune
+            return;
+        }
+        if (!st_) {
+            e->np = np, e->fs_code = fs_code, e->out_mask = out_mask;
+            __atomic_store_n(&e->state, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+static bool gbuf_pm_get(const NvnProgram *np, uint64_t fs_code, uint32_t *out_mask) {
+    if (!np || !fs_code) return false;
+    unsigned i = gbuf_pm_slot(np, fs_code);
+    for (int n = 0; n < 64; n++) {
+        const GbufProgMask *e = &gbuf_pm[(i + n) & (GBUF_PM_SLOTS - 1)];
+        uint8_t st_ = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
+        if (!st_) return false;
+        if (e->np == np && e->fs_code == fs_code) {
+            if (st_ == 2) return false;
+            *out_mask = e->out_mask;
+            return true;
+        }
+    }
+    return false;
+}
+typedef struct { const NvnProgram *prog; uint32_t chmask, written, steps; bool ok, stop; } GbufScan;
+static void gbuf_scan_list(uint64_t handle, GbufScan *s, int depth) {
+    uint64_t p = handle;
+    while (s->ok && !s->stop) {
+        if (!p || ++s->steps > 200000) { s->ok = false; return; }
+        const CmdRec *r = (const CmdRec *)(uintptr_t)p;
+        if (r->size < sizeof(CmdRec) || r->op >= CMD_COUNT) { s->ok = false; return; }
+        switch (r->op) {
+        case CMD_END: return;
+        case CMD_JUMP: p = r->x[0]; continue;
+        case CMD_CALL: {
+            if (depth >= 8) { s->ok = false; return; }
+            const uint64_t *h = (const uint64_t *)r->extra;
+            for (uint64_t i = 0; i < r->x[0] && s->ok && !s->stop; i++) gbuf_scan_list(h[i], s, depth + 1);
+            break;
+        }
+        case CMD_BIND_PROGRAM: s->prog = (const NvnProgram *)(uintptr_t)r->x[0]; break;
+        case CMD_BIND_CHANNEL_MASK: memcpy(&s->chmask, r->extra, 4); break;
+        case CMD_SET_RENDER_TARGETS: s->stop = true; return;
+        case CMD_CLEAR_COLOR: {
+            int idx = (int)r->x[0];
+            if (idx >= 0 && idx < st.rt.ncolor && (r->x[2] & 0xF)) s->written |= 1u << idx;
+            break;
+        }
+        case CMD_DRAW_ARRAYS:
+        case CMD_DRAW_ELEMENTS:
+        case CMD_DRAW_ARRAYS_INDIRECT:
+        case CMD_DRAW_ELEMENTS_INDIRECT: {
+            if (!s->prog) { s->ok = false; return; }
+            uint32_t om;
+            if (!gbuf_pm_get(s->prog, s->prog->stages[1].code_addr, &om)) { s->ok = false; return; }
+            for (int i = 0; i < st.rt.ncolor && i < 8; i++)
+                if (((om >> (i * 4)) & 0xF) && ((s->chmask >> (i * 4)) & 0xF)) s->written |= 1u << i;
+            break;
+        }
+        case CMD_BIND_BLEND: case CMD_BIND_COLOR: case CMD_BIND_DEPTH_STENCIL: case CMD_BIND_MULTISAMPLE:
+        case CMD_BIND_POLYGON: case CMD_BIND_VERTEX_ATTRIB: case CMD_BIND_VERTEX_STREAM:
+        case CMD_BIND_VERTEX_BUFFERS: case CMD_BIND_UNIFORM_BUFFERS: case CMD_BIND_STORAGE_BUFFERS:
+        case CMD_BIND_TEXTURES: case CMD_BIND_IMAGES: case CMD_SET_TEXTURE_POOL: case CMD_SET_SAMPLER_POOL:
+        case CMD_SET_VIEWPORTS: case CMD_SET_SCISSORS: case CMD_SET_DEPTH_RANGES: case CMD_SET_BLEND_COLOR:
+        case CMD_SET_STENCIL: case CMD_SET_PRIMITIVE_RESTART: case CMD_SET_ALPHA_REF: case CMD_SET_DEPTH_BOUNDS:
+        case CMD_SET_POLYGON_OFFSET: case CMD_SET_LINE_WIDTH: case CMD_SET_POINT_SIZE: case CMD_SET_SAMPLE_MASK:
+        case CMD_SET_RENDER_ENABLE: case CMD_CLEAR_DEPTH_STENCIL: case CMD_CLEAR_BUFFER: case CMD_UPDATE_UNIFORM_BUFFER:
+        case CMD_FENCE_SYNC: case CMD_WAIT_SYNC: case CMD_BARRIER: case CMD_SIGNAL_EVENT: case CMD_WAIT_EVENT:
+        case CMD_REPORT_COUNTER: case CMD_SET_COPY_STRIDES: case CMD_SET_DEPTH_CLAMP: case CMD_BIND_TEXTURES_DEFERRED:
+            break;
+        default:
+            // Copies, dispatches, clear-texture, discard, draw-texture: can change targets / pass state in ways this
+            // light scan does not model. Stop and keep the pass at baseline.
+            s->ok = false;
+            return;
+        }
+        p += r->size;
+    }
+}
+static void gbuf_prune_after_clear(VkRenderingAttachmentInfo *ca, uint32_t cleared_at_load, bool main_gbuf) {
+    if (!main_gbuf || !gbuf_prune_on() || !g_vk.load_store_none || naliases) return;
+    GbufScan s = {.prog = st.program, .chmask = st.channel_mask, .written = 0, .ok = true, .stop = false};
+    if (g_cur_rec) gbuf_scan_list((uint64_t)(uintptr_t)g_cur_rec, &s, 0);
+    if (!s.ok) {
+        gb_prune_unknown++;
+        static int una;
+        if (gbuf_log_on() && una++ < 12)
+            LOG("[gbuf] scan unknown frame %llu: pass has an unmodelled op or uncached program (keep baseline)\n",
+                (unsigned long long)renderer_present_count());
+        return;
+    }
+    uint32_t touched = s.written | cleared_at_load;
+    uint32_t drop = 0;
+    bool do_null = gbuf_null_on();
+    for (int i = 0; i < (int)pass_ncolor && i < 8; i++) {
+        if (!ca[i].imageView || (pass_dup_null & (1u << i)) || (touched & (1u << i))) continue;
+        ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+        if (do_null) {
+            ca[i].imageView = VK_NULL_HANDLE;
+            pass_color[i] = VK_FORMAT_UNDEFINED;
+            pass_dup_null |= 1u << i;
+        }
+        drop |= 1u << i;
+    }
+    if (!drop) return;
+    gb_prune_passes++;
+    for (uint32_t d = drop; d; d &= d - 1) gb_prune_slots++;
+    if (gbuf_log_on() || gb_prune_logs++ < 8 || (gb_prune_passes % 600) == 0)
+        LOG("[gbuf] prune frame %llu pass %ux%u touched=%#x drop=%#x%s (passes=%llu slots=%llu unknown=%llu)\n",
+            (unsigned long long)renderer_present_count(), pass_w, pass_h, touched, drop, do_null ? " [null]" : "",
+            (unsigned long long)gb_prune_passes, (unsigned long long)gb_prune_slots, (unsigned long long)gb_prune_unknown);
+}
+
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
     vk_end_pass();
+    bool gbuf_candidate = false;
+    pass_vrs = false;
     pass_fg_depth = NULL;
     pass_rt_depth = pass_rt_normal = pass_rt_mat = NULL;
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
@@ -2973,11 +3156,16 @@ static void begin_pass(void) {
         // image the upscaler composites, and XEG VisibleMask does not support its normal format.
         TexBackend *rt_d = st.rt.depth->backend;
         TexBackend *rt_n = st.rt.color[3] && st.rt.color[3]->backend ? st.rt.color[3]->backend : NULL;
-        if (rt_d && rt_n && rt_d->format == VK_FORMAT_D32_SFLOAT && rt_n->format == VK_FORMAT_R8G8B8A8_UNORM &&
-            ohos_rt_render_scene_begin()) {  // OHOS ray tracing: capture draws of this G-buffer pass
-            pass_rt_depth = rt_d;
-            pass_rt_normal = rt_n;
-            pass_rt_mat = st.rt.color[0]->backend;  // material-class target (water = 22 via rt_water_material)
+        gbuf_candidate = rt_d && rt_n && rt_d->format == VK_FORMAT_D32_SFLOAT && rt_n->format == VK_FORMAT_R8G8B8A8_UNORM;
+        if (gbuf_candidate) {
+            vrs_static_rate();
+            if (g_vk.vrs && vrs_rate_w > 0 && rt_d->width >= 16 && rt_d->height >= 16)
+                pass_vrs = true;
+            if (ohos_rt_render_scene_begin()) {  // OHOS ray tracing: capture draws of this G-buffer pass
+                pass_rt_depth = rt_d;
+                pass_rt_normal = rt_n;
+                pass_rt_mat = st.rt.color[0]->backend;  // material-class target (water = 22 via rt_water_material)
+            }
         }
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
@@ -3227,6 +3415,7 @@ static void begin_pass(void) {
             cleared_at_load = (done & 0xffu) | ((done >> 8) ? 1u << 8 : 0);
         }
     }
+    gbuf_prune_after_clear(ca, cleared_at_load, gbuf_candidate);
     if (unowned_wb) {
         for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) {
             if (!((unowned_wb >> i) & 1) || !ca[i].imageView) continue;
@@ -3262,6 +3451,15 @@ static void begin_pass(void) {
     if (!vk_begin_rendering_ex(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                                (VkSampleCountFlagBits)pass_samples, true))
         return;
+    if (g_vk.vrs) {
+        VkExtent2D fs = {pass_vrs ? (uint32_t)vrs_rate_w : 1u, pass_vrs ? (uint32_t)vrs_rate_h : 1u};
+        VkFragmentShadingRateCombinerOpKHR comb[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                                                      VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+        vkCmdSetFragmentShadingRateKHR(cb, &fs, comb);
+        static int vrs_logged;
+        if (pass_vrs && !vrs_logged)
+            LOG("[vrs] static %ux%u active on main scene G-buffer pass %ux%u\n", fs.width, fs.height, minw, minh), vrs_logged = 1;
+    }
     memset(pass_cview_vk, 0, sizeof pass_cview_vk);
     for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) pass_cview_vk[i] = ca[i].imageView;
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -3448,6 +3646,13 @@ static const VkDynamicState DYN[] = {
 // without extended dynamic state at all, the eight before them too - PipeKey.fx, clear_pipeline)
 #define NDYN_CORE 7  // (Vulkan 1.0's, the first ones above)
 #define NDYN (!g_vk.eds ? NDYN_CORE : sizeof DYN / sizeof DYN[0] - (g_vk.eds2 ? 0 : 2))
+// The pipeline's dynamic states, plus fragment shading rate when VK_KHR_fragment_shading_rate is in use (LARECOMP_VRS).
+static uint32_t dyn_states(VkDynamicState *out) {
+    uint32_t n = NDYN;
+    memcpy(out, DYN, n * sizeof *out);
+    if (g_vk.vrs) out[n++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+    return n;
+}
 
 // Fixed-function state that isn't part of a pipeline is set explicitly on every bind (it persists across pipelines).
 static void dyn_defaults(VkCommandBuffer cb) {
@@ -3478,6 +3683,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
     uint64_t key = 0xcbf29ce484222325ull;
 #define MIX(v) do { uint64_t v_ = (uint64_t)(v); for (int b_ = 0; b_ < 8; b_++) { key ^= (v_ >> (b_ * 8)) & 0xFF; key *= 0x100000001B3ull; } } while (0)
     MIX(index); MIX(kind); MIX(mask); MIX(depth); MIX(stencil); MIX(pass_ncolor); MIX(pass_depth); MIX(pass_stencil); MIX(pass_samples);
+    MIX(g_vk.vrs);
     for (uint32_t i = 0; i < pass_ncolor; i++) MIX(pass_color[i]);
     uint32_t slot = (uint32_t)key & (CLEAR_TAB - 1);
     for (int p = 0; p < CLEAR_TAB; p++, slot = (slot + 1) & (CLEAR_TAB - 1)) {
@@ -3508,6 +3714,10 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
                                               .attachmentCount = pass_ncolor, .pAttachments = cba};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = NDYN, .pDynamicStates = DYN};
+    VkDynamicState cdyn[20];
+    uint32_t cndyn = dyn_states(cdyn);
+    dy.dynamicStateCount = cndyn;
+    dy.pDynamicStates = cdyn;
     if (!g_vk.eds) {  // (no extended dynamic state: as clear() sets them)
         ds.depthTestEnable = ds.depthWriteEnable = depth;
         ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
@@ -4891,19 +5101,11 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     }
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = k->ncolor, .pAttachments = cba};
-    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                                           .dynamicStateCount = NDYN, .pDynamicStates = DYN};
-#if defined(__ANDROID__) || defined(__OHOS__)
-    _Static_assert(sizeof DYN / sizeof DYN[0] < 20, "gdyn buffer too small for VK_DYNAMIC_STATE_VERTEX_INPUT_EXT");
     VkDynamicState gdyn[20];
-    if (g_vk.dyn_vi) {
-        uint32_t ngdyn = NDYN;
-        memcpy(gdyn, DYN, ngdyn * sizeof *gdyn);
-        gdyn[ngdyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
-        dy.dynamicStateCount = ngdyn;
-        dy.pDynamicStates = gdyn;
-    }
-#endif
+    uint32_t ngdyn = dyn_states(gdyn);
+    if (g_vk.dyn_vi) gdyn[ngdyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                           .dynamicStateCount = ngdyn, .pDynamicStates = gdyn};
     if (k->fx.on) {  // (no extended dynamic state: the draw's own, PipeFx)
         const PipeFx *x = &k->fx;
         ia.topology = (VkPrimitiveTopology)x->topo;
@@ -5130,6 +5332,11 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
 
 #if defined(__ANDROID__) || defined(__OHOS__)
 #include "pipeline_prewarm.inc"
+// Overlay (perf_overlay.mm): 1 while shader translation, pipeline compilation or prewarm seeding is still running.
+int vk_bg_compile_busy(void) {
+    if (!jobs_all_idle()) return 1;
+    return pw_pending && !pw_pending->evicted && atomic_load(&pw_pending->state) == 0;
+}
 #endif
 
 // ================================================================== feedback snapshots (renderer.m resolve_feedback)
@@ -5515,6 +5722,7 @@ static Prog *fetch_base;  // (the normal program of the variant this draw was gi
 static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     Prog *pr = *ppr;
     nfeedback = 0;
+    bool snap_synced = false;  // (GBUF_SNAP_FUSE: one full barrier for all snapshots of this draw)
     ninplace = 0;
     fetch_base = NULL;
     inplace_att_due = false;
@@ -5540,6 +5748,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     if (off) return;
     static int always = -1;
     if (always < 0) always = getenv("LARECOMP_FEEDBACK_ALWAYS") != NULL;
+    if (!always && pr->vi->ntex == 0 && pr->fi->ntex == 0) return;  // (nothing can sample an attachment)
     uint32_t written = draw_written | (in_pass && !st.rt_dirty ? pass_written : 0);
     ShaderInfo *infos[2] = {pr->vi, pr->fi};
     // LARECOMP_FEEDBACK_INPUT_ATT: where the loop below would end the pass for a colour target this pass wrote, a
@@ -5712,7 +5921,10 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
             vk_end_pass();
             TexBackend *dst = snapshot_image(t, src);
             VkCommandBuffer cb = vk_cmd();
-            vk_full_barrier(cb);
+            if (!gbuf_snap_fuse_on() || !snap_synced) {
+                vk_full_barrier(cb);
+                snap_synced = true;
+            }
             gp_mark(cb, "feedback snapshot %ux%u fmt %d", src->width, src->height, src->format);
             for (uint32_t lv = 0; lv < dst->levels; lv++) {
                 uint32_t w = src->width >> lv, h = src->height >> lv;
@@ -5728,6 +5940,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                 snprintf(path, sizeof path, "build/fbdepth_%03d_snap.pgm", nd++);
                 debug_save_depth(dst, path);
                 cb = vk_cmd();
+                snap_synced = false;
             }
             feedback_tex[nfeedback] = t;
             feedback_snap[nfeedback] = dst;
@@ -5916,6 +6129,56 @@ static void panefix_log(const char *why, const float *f) {
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
     if (k == 0) {
+        // OHOS: reuse the driver-constants copy when this stage's sbuf table (and compute ubuf/gx..gz) is identical to
+        // the previous draw of the same submission (most draws). LARECOMP_DRV_CACHE=0 disables it for A/B.
+        static struct {
+            uint64_t seq, size;
+            int stage;
+            uint32_t gx, gy, gz;
+            Range ub[16], sb[16];
+            VkDescriptorBufferInfo d;
+        } dcache[3];
+        uint64_t dsize = si->cbuf_size[0] > 0x800 ? 0x800 : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
+        if (dsize < 0x500 && stage == 5) dsize = 0x500;
+        static int drv_cache = -1;
+        if (drv_cache < 0) drv_cache = getenv("LARECOMP_DRV_CACHE") ? atoi(getenv("LARECOMP_DRV_CACHE")) != 0 : 1;
+        int cslot = stage == 5 ? 2 : stage == 1 ? 1 : stage == 0 ? 0 : -1;
+        if (drv_cache && cslot >= 0) {
+            uint64_t seq = vk_pending_seq();
+            typeof(dcache[0]) *c = &dcache[cslot];
+            bool same = c->seq == seq && c->stage == stage && c->size == dsize && c->d.buffer != VK_NULL_HANDLE;
+            if (same && stage == 5) same = c->gx == gx && c->gy == gy && c->gz == gz;
+            for (int i = 0; same && i < 16; i++)
+                same = c->sb[i].addr == st.sbuf[stage][i].addr && c->sb[i].size == st.sbuf[stage][i].size;
+            if (same && stage == 5)
+                for (int i = 0; same && i < 16; i++)
+                    same = c->ub[i].addr == st.ubuf[5][i].addr && c->ub[i].size == st.ubuf[5][i].size;
+            if (same) return c->d;
+            uint32_t drv[0x800 / 4] = {0};
+            if (stage == 5) {
+                drv[0x200 / 4] = gx; drv[0x204 / 4] = gy; drv[0x208 / 4] = gz;
+                for (int i = 0; i < 16; i++) {
+                    uint32_t *u = &drv[(0x210 + 16 * i) / 4];
+                    u[0] = (uint32_t)st.ubuf[5][i].addr; u[1] = (uint32_t)(st.ubuf[5][i].addr >> 32); u[2] = (uint32_t)st.ubuf[5][i].size;
+                    uint32_t *e = &drv[(0x310 + 16 * i) / 4];
+                    e[0] = (uint32_t)st.sbuf[5][i].addr; e[1] = (uint32_t)(st.sbuf[5][i].addr >> 32); e[2] = (uint32_t)st.sbuf[5][i].size;
+                }
+            } else {
+                uint32_t base = 0x110 + 0x100 * (stage == 1 ? 4 : 0);
+                for (int i = 0; i < 16; i++) {
+                    uint32_t *e = &drv[(base + 16 * i) / 4];
+                    e[0] = (uint32_t)st.sbuf[stage][i].addr;
+                    e[1] = (uint32_t)(st.sbuf[stage][i].addr >> 32);
+                    e[2] = (uint32_t)st.sbuf[stage][i].size;
+                }
+            }
+            VkDescriptorBufferInfo d = ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, dsize, 256), dsize);
+            c->seq = seq; c->size = dsize; c->stage = stage; c->gx = gx; c->gy = gy; c->gz = gz;
+            memcpy(c->sb, st.sbuf[stage], sizeof c->sb);
+            if (stage == 5) memcpy(c->ub, st.ubuf[5], sizeof c->ub);
+            c->d = d;
+            return d;
+        }
         uint32_t drv[0x800 / 4] = {0};
         if (stage == 5) {
             drv[0x200 / 4] = gx; drv[0x204 / 4] = gy; drv[0x208 / 4] = gz;
@@ -10734,6 +10997,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (mali_tile_split && draw_inplace_feedback) mali_pass_feedback = true;
 #endif
     if (g_debug_frame) pick_after_draw();
+    gbuf_pm_put(st.program, pr->code[1], pr->fs_out_mask);
     pass_written |= draw_w;
     stat_draws++;
     cum_draws++;
@@ -11578,8 +11842,9 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
                (pmode == 98 || g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1);
     if (fsr) *iw_out = ow, *ih_out = oh;  // (Video > Color after it keeps that size)
     bool color = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
+    bool fuse_color = fxaa && color && !g_settings.lut_enabled && !getenv("LARECOMP_NO_FUSED_COLOR");  // one full-screen pass instead of FXAA + color
     if (!smaa && !fxaa && !fsr && !color && !g_settings.lut_enabled) return v;
-    gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? " color" : "",
+    gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? (fuse_color ? " color(fused)" : " color") : "",
             b->width, b->height, ow, oh);
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
@@ -11597,9 +11862,15 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         VkImageView bi[3] = {v, post_view(weights)};
         post_pass(cb, "smaa_blend.frag", bi, 2, out, m, false);
         v = post_view(out);
-    } else if (fxaa) {  // FXAA (shaders.c fxaa.frag): one pass
+    } else if (fxaa) {  // FXAA (shaders.c fxaa.frag): one pass; grade into the same pass when fused
         float w = (float)b->width, h = (float)b->height;
-        float m[8] = {1.0f / w, 1.0f / h, w, h};
+        float m[8] = {1.0f / w, 1.0f / h, w, h, 0, 0, 0, 0};
+        if (fuse_color) {
+            m[4] = g_settings.color_saturation;
+            m[5] = g_settings.color_contrast;
+            m[6] = 1.0f / g_settings.color_brightness;
+            color = false;
+        }
         TexBackend *out = post_image(2, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
         VkImageView in[3] = {v};
         post_pass(cb, "fxaa.frag", in, 1, out, m, false);

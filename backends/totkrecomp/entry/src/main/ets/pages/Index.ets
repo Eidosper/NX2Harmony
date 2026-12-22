@@ -267,7 +267,5 @@ struct Launcher {
     .width('100%')
     .height('100%')
     .backgroundColor(Ui.bg)
-    // Let the launcher background paint under the status/navigation safe areas too.
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

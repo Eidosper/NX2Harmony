@@ -141,9 +141,35 @@ void ApplyRuntimeEnv(void) {
     std::snprintf(val, sizeof val, "1");
     ReadIniValue(ini, "render_pin", val, sizeof val);
     setenv("LARECOMP_OHOS_NO_PIN", std::strcmp(val, "0") == 0 ? "1" : "0", 1);
-    std::snprintf(val, sizeof val, "0");
+    std::snprintf(val, sizeof val, "auto");
     ReadIniValue(ini, "feedback_inplace", val, sizeof val);
-    if (std::strcmp(val, "1") == 0) setenv("LARECOMP_FEEDBACK_INPLACE", "1", 1); else unsetenv("LARECOMP_FEEDBACK_INPLACE");
+    if (std::strcmp(val, "1") == 0) {
+        setenv("LARECOMP_FEEDBACK_INPLACE", "1", 1);
+        unsetenv("LARECOMP_FEEDBACK_COPY");
+    } else if (std::strcmp(val, "off") == 0) {
+        // "off" (new UI): force whole-target copies even on GPUs where automatic would enable in-place.
+        unsetenv("LARECOMP_FEEDBACK_INPLACE");
+        setenv("LARECOMP_FEEDBACK_COPY", "1", 1);
+    } else {
+        // "auto", missing, or legacy "0" (old default): let vk_inplace_auto() decide
+        // (Maleoon 0x19E5 / Mali 0x13B5 / Adreno 7xx-8xx / Turnip; other GPUs stay on copies).
+        unsetenv("LARECOMP_FEEDBACK_INPLACE");
+        unsetenv("LARECOMP_FEEDBACK_COPY");
+    }
+    std::snprintf(val, sizeof val, "0");
+    ReadIniValue(ini, "kspin_us", val, sizeof val);
+    if (std::strcmp(val, "200") == 0 || std::strcmp(val, "400") == 0)
+        setenv("LARECOMP_KSPIN_US", val, 1);
+    else
+        unsetenv("LARECOMP_KSPIN_US");
+    std::snprintf(val, sizeof val, "auto");
+    ReadIniValue(ini, "pass_split", val, sizeof val);
+    if (std::strcmp(val, "off") == 0) setenv("LARECOMP_VK_SPLIT_US", "0", 1);
+    else unsetenv("LARECOMP_VK_SPLIT_US");
+    std::snprintf(val, sizeof val, "auto");
+    ReadIniValue(ini, "chunk_submit", val, sizeof val);
+    if (std::strcmp(val, "off") == 0) setenv("LARECOMP_VK_CHUNK_US", "0", 1);
+    else unsetenv("LARECOMP_VK_CHUNK_US");
     std::snprintf(val, sizeof val, "0");
     ReadIniValue(ini, "heap_file", val, sizeof val);
     if (std::strcmp(val, "1") == 0) setenv("LARECOMP_VK_MEMFD", "1", 1); else unsetenv("LARECOMP_VK_MEMFD");

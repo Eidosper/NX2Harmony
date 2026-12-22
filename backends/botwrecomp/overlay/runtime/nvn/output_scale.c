@@ -128,7 +128,7 @@ static void oh_res_load(void) {
     else if (g_oh_out_h == 1440) snprintf(out_s, sizeof out_s, "2K 1440p");
     else if (g_oh_out_h == 2160) snprintf(out_s, sizeof out_s, "4K 2160p");
     else if (g_oh_out_h > 0) snprintf(out_s, sizeof out_s, "%dp capped", g_oh_out_h);
-    else snprintf(out_s, sizeof out_s, "auto (follow scene max <=1080p)");
+    else snprintf(out_s, sizeof out_s, "auto (follow scene max)");
     LOG("[res] launcher: scene max %s, %s, output %s, quality_preview %s, supersample %d%%\n", max_s,
         g_oh_dyn ? "dynamic 50-100%" : "fixed", out_s, g_oh_preview ? "on" : "off", g_oh_ssaa);
 }
@@ -136,7 +136,7 @@ static void oh_res_load(void) {
 // OHOS display scaling: the swapchain is resized to physical pixels, so a 10:7 unfolded screen only shows the 16:9
 // picture in a width-limited ~80% high box. Return the picture's target lines (not the window's full height) so the
 // caller can size the swapchain to contain exactly that many content lines; the compositor then upscales it to the
-// screen. Follows the same auto rule as output_scale(): scene max capped to 1080 lines.
+// screen. Follows the same auto rule as output_scale(): the configured scene maximum.
 int oh_output_swap_content_lines(int window_w, int window_h) {
     oh_res_load();
     if (!g_oh_valid || window_w <= 0 || window_h <= 0) return 0;
@@ -149,8 +149,9 @@ int oh_output_swap_content_lines(int window_w, int window_h) {
     }
     if (g_oh_out_h > 0) return g_oh_out_h;
     double scene_max = g_oh_max_h == -1 ? 540.0 * fit : g_oh_max_h > 0 ? (double)g_oh_max_h : 1080.0;
-    double lines = fmin(1080.0, scene_max);
+    double lines = scene_max;
     if (lines < 360.0) lines = 360.0;
+    if (lines > 4320.0) lines = 4320.0;
     return (int)lround(lines);
 }
 
@@ -292,16 +293,17 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
             out_lines = env_lines;
         } else if (g_oh_valid) {
             // Launcher output height (-1 = 1/2 native; >0 = that many base 16:9 lines). Auto (0) follows the
-            // configured scene maximum (the "渲染最高分辨率" row) as the final compose height, capped at 1080 lines:
-            // 720p scene -> 720p compose, 900p -> 900p, 1080p or higher -> 1080p, 1/2 native -> the half-native lines.
-            // Dynamic resolution only lowers the 3D scene below that maximum; HUD/menu compose stays stable at the
-            // maximum instead of resizing every step. This avoids rendering a 3K native final image (and its
+            // configured scene maximum (the "渲染最高分辨率" row) as the final compose height: 720p scene ->
+            // 720p compose, 900p -> 900p, 1080p -> 1080p, 2K -> 2K, 4K preview -> 4K, 1/2 native -> its half-native
+            // lines. Dynamic resolution only lowers the 3D scene below that maximum; HUD/menu compose stays stable
+            // at the maximum instead of resizing every step. This avoids rendering a 3K native final image (and its
             // FXAA/SGSR1/color passes) for a 450p-900p scene, while not upscaling the final image beyond the scene's
             // own maximum either. The present pass still fits/scales it to the window.
             out_auto = g_oh_out_h == 0;
             double scene_max = g_oh_max_h == -1 ? half_base_lines : g_oh_max_h > 0 ? (double)g_oh_max_h : 1080.0;
-            double auto_lines = scene_max > 0 ? fmin(1080.0, scene_max) : 1080.0;
+            double auto_lines = scene_max > 0 ? scene_max : 1080.0;
             if (auto_lines < 360.0) auto_lines = 360.0;
+            if (auto_lines > 4320.0) auto_lines = 4320.0;
             out_lines = g_oh_out_h == -1 ? half_base_lines : g_oh_out_h > 0 ? (double)g_oh_out_h
                       : g_oh_out_h == 0 ? auto_lines : 0.0;
         } else {

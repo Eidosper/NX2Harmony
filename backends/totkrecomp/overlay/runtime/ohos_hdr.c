@@ -401,6 +401,18 @@ void ohos_hdr_apply_swapchain(void *vk_device, void *vk_swapchain, void *oh_nati
     g_saved_nw = oh_native_window;
     g_meta_dirty = 0;
 
+#if defined(__OHOS__)
+    // Display scaling (output_scaling=display): the swapchain is smaller than the XComponent surface. HarmonyOS's
+    // compositor does not stretch the buffer to the surface by default (the picture shows in a scaled-down box).
+    // SCALE_TO_WINDOW_V2 stretches it to the surface in both axes; the swapchain keeps the window aspect ratio, so
+    // the picture is not distorted. Set on every swapchain creation (geometry changes reset the queue's mode).
+    if (oh_native_window) {
+        int rc_scale = OH_NativeWindow_NativeWindowSetScalingModeV2((OHNativeWindow *)oh_native_window,
+                                                                    OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
+        LOG("[vk] OHOS window scaling: SCALE_TO_WINDOW_V2 rc=%d\n", rc_scale);
+    }
+#endif
+
     if (g_req == OHOS_HDR_MODE_OFF) {
         rebuild_detail();
         LOG("[hdr] active=SDR (hdr=off, default)\n");

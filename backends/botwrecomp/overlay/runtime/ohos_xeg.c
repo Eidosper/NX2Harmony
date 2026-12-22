@@ -27,6 +27,7 @@ typedef VkResult (VKAPI_PTR *PFN_OhosXegEnumerate)(VkPhysicalDevice, uint32_t*, 
 
 static bool g_xeg_probed;
 static bool g_xeg_has_spatial;
+static bool g_xeg_has_adaptive_vrs;
 static bool g_hw_rt_vk;
 static bool g_xeg_rt_any;
 static bool g_xeg_rt_shadow_ao;
@@ -36,6 +37,7 @@ static bool g_fg_supported;
 static void *g_xeg_lib;
 
 bool ohos_xeg_has_spatial_upscale(void) { return g_xeg_probed && g_xeg_has_spatial; }
+bool ohos_xeg_has_adaptive_vrs(void) { return g_xeg_probed && g_xeg_has_adaptive_vrs; }
 bool ohos_xeg_hw_rt_support(void) { return g_xeg_probed && g_hw_rt_vk; }
 bool ohos_xeg_rt_extensions(void) { return g_xeg_probed && g_xeg_rt_any; }
 bool ohos_xeg_has_rt_shadow_ao(void) { return g_xeg_probed && g_xeg_rt_shadow_ao; }
@@ -70,6 +72,7 @@ void ohos_xeg_probe(void *vk_physical_device) {
     // Vulkan device extensions and ray-tracing feature bits (driver truth, separate from XEngine wrappers).
     uint32_t ne = 0;
     const char *ext_names[256];
+    char ext_store[256][64];
     uint32_t ext_n = 0;
     VkResult vk_ext_res = VK_INCOMPLETE;
     if (phys && vkEnumerateDeviceExtensionProperties) {
@@ -78,8 +81,10 @@ void ohos_xeg_probe(void *vk_physical_device) {
             VkExtensionProperties *ep = calloc(ne, sizeof *ep);
             if (ep) {
                 if (vkEnumerateDeviceExtensionProperties(phys, NULL, &ne, ep) == VK_SUCCESS) {
-                    for (uint32_t i = 0; i < ne && ext_n < sizeof ext_names / sizeof *ext_names; i++)
-                        ext_names[ext_n++] = ep[i].extensionName;
+                    for (uint32_t i = 0; i < ne && ext_n < sizeof ext_names / sizeof *ext_names; i++) {
+                        snprintf(ext_store[ext_n], sizeof ext_store[i], "%s", ep[i].extensionName);
+                        ext_names[ext_n++] = ext_store[i];
+                    }
                 }
                 free(ep);
             }
@@ -89,8 +94,9 @@ void ohos_xeg_probe(void *vk_physical_device) {
     bool vk_as = has_name(ext_names, ext_n, "VK_KHR_acceleration_structure");
     bool vk_rtp = has_name(ext_names, ext_n, "VK_KHR_ray_tracing_pipeline");
     bool vk_sr = has_name(ext_names, ext_n, "VK_EXT_super_resolution");
+    bool vk_fsr = has_name(ext_names, ext_n, "VK_KHR_fragment_shading_rate");
 
-    int f_rq = -1, f_as = -1, f_rtp = -1;
+    int f_rq = -1, f_as = -1, f_rtp = -1, f_vrs_pipe = -1, f_vrs_attach = -1;
 #if defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
     if (phys && vkGetPhysicalDeviceFeatures2 && (vk_rq || vk_as || vk_rtp)) {
         VkPhysicalDeviceRayQueryFeaturesKHR rq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -105,6 +111,14 @@ void ohos_xeg_probe(void *vk_physical_device) {
         f_rq = rq.rayQuery ? 1 : 0;
         f_as = as.accelerationStructure ? 1 : 0;
         f_rtp = rtp.rayTracingPipeline ? 1 : 0;
+    }
+    if (phys && vkGetPhysicalDeviceFeatures2 && vk_fsr) {
+        VkPhysicalDeviceFragmentShadingRateFeaturesKHR vf = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vf};
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        f_vrs_pipe = vf.pipelineFragmentShadingRate ? 1 : 0;
+        f_vrs_attach = vf.attachmentFragmentShadingRate ? 1 : 0;
     }
 #endif
 
@@ -142,6 +156,7 @@ void ohos_xeg_probe(void *vk_physical_device) {
     }
 
     g_xeg_has_spatial = strstr(xeg_names, "XEG_spatial_upscale") != NULL;
+    g_xeg_has_adaptive_vrs = strstr(xeg_names, "XEG_adaptive_vrs") != NULL;
     g_xeg_rt_shadow_ao = strstr(xeg_names, "XEG_rt_shadow_ao") != NULL;
     g_xeg_rt_reflection = strstr(xeg_names, "XEG_rt_reflection") != NULL;
     g_xeg_rtgi = strstr(xeg_names, "XEG_rtgi") != NULL;
@@ -194,6 +209,9 @@ void ohos_xeg_probe(void *vk_physical_device) {
     appendf(out, sizeof out, &off, "vk_acceleration_structure=%d\n", vk_as ? 1 : 0);
     appendf(out, sizeof out, &off, "vk_ray_tracing_pipeline=%d\n", vk_rtp ? 1 : 0);
     appendf(out, sizeof out, &off, "vk_ext_super_resolution=%d\n", vk_sr ? 1 : 0);
+    appendf(out, sizeof out, &off, "vk_fragment_shading_rate=%d\n", vk_fsr ? 1 : 0);
+    appendf(out, sizeof out, &off, "feat_fragment_shading_rate_pipeline=%d\n", f_vrs_pipe);
+    appendf(out, sizeof out, &off, "feat_fragment_shading_rate_attachment=%d\n", f_vrs_attach);
     appendf(out, sizeof out, &off, "feat_ray_query=%d\n", f_rq);
     appendf(out, sizeof out, &off, "feat_acceleration_structure=%d\n", f_as);
     appendf(out, sizeof out, &off, "feat_ray_tracing_pipeline=%d\n", f_rtp);
@@ -234,6 +252,7 @@ void ohos_xeg_probe(void *vk_physical_device) {
 #else
 void ohos_xeg_probe(void *vk_physical_device) { (void)vk_physical_device; }
 bool ohos_xeg_has_spatial_upscale(void) { return false; }
+bool ohos_xeg_has_adaptive_vrs(void) { return false; }
 bool ohos_xeg_hw_rt_support(void) { return false; }
 bool ohos_xeg_rt_extensions(void) { return false; }
 bool ohos_xeg_has_rt_shadow_ao(void) { return false; }

@@ -114,6 +114,15 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('game_pin', '性能', '游戏线程绑大核', '1',
     [new Choice('1', '开（主线程/工作线程绑大核簇）'), new Choice('0', '关（全核调度）')],
     '把游戏主线程和 job 工作线程绑到 capacity≥60% 的大核簇（避开 vk-render 独占的最快核）并尝试 nice -10，避免迁移到小核低频；若调度异常或发热不均可关', V_143),
+  new SettingOption('kspin_us', '性能', '等待自旋（实验）', '0',
+    [new Choice('0', '关（默认，直接休眠）'), new Choice('200', '200 μs（上游推荐）'), new Choice('400', '400 μs（更激进）')],
+    '内核等待前先忙等一小段再休眠（LARECOMP_KSPIN_US）：上游 TOTK 在 Android 实测 200 μs +1.1%、400 μs +4.3% 帧率，缩短跨线程唤醒延迟；默认关，改后重启游戏页生效', V_143),
+  new SettingOption('pass_split', '性能', '长 pass 分段提交（实验）', 'auto',
+    [new Choice('auto', '自动（默认，译码 3 ms 处分段）'), new Choice('off', '关（整条 pass 一次提交）')],
+    '异步渲染时，一条很长的 pass 翻译超过约 3 ms 就先结束并提交，让 GPU 提前开工；瓦片 GPU 上可能带来 store/reload 开销。设为关则不中途拆 pass（LARECOMP_VK_SPLIT_US=0），作为 A/B 开关，重启游戏页生效', V_143),
+  new SettingOption('chunk_submit', '性能', '分块提交（实验）', 'auto',
+    [new Choice('auto', '自动（默认，约 2 ms 提交一次）'), new Choice('off', '关（整帧译完再提交）')],
+    '异步渲染时按 pass 边界约每 2 ms 提交一次，让 GPU 与翻译重叠（LARECOMP_VK_CHUNK_US=0 关闭）；若低帧/卡顿或想测整帧提交对照可关，重启游戏页生效', V_143),
   new SettingOption('opengtx', '性能', 'OpenGTX 场景加速（实验）', '0',
     [new Choice('0', '关（默认）'), new Choice('1', '开（系统调度提示，需重启游戏页）')],
     '通过 libopengtx.so 把目标帧率（跟随帧率上限）/分辨率/包名和主线程、渲染线程 ID 告诉系统，供 LTPO 与频率调度参考；默认关，设备/库不支持或调用失败只记日志不影响游戏。开启后日志出现 [opengtx] SetConfiguration r=0 / Activate r=0；异常可关', V_143),
@@ -123,9 +132,10 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('ubo_direct', '性能', '常量缓冲原地绑定（实验）', '0',
     [new Choice('0', '关（安全）'), new Choice('1', '开（需先开零拷贝堆）')],
     '配合“游戏内存零拷贝”：把放在游戏堆里的常量缓冲直接绑定给 GPU，不再每帧复制数千次（上游 BOTW 实测约省 3ms/60fps 帧）；依赖 heap_file=1，未生效或画面异常可关', V_143),
-  new SettingOption('feedback_inplace', '性能', '反馈回路原地读取（高风险实验）', '0',
-    [new Choice('0', '关（上游默认，安全）'), new Choice('1', '开（Mali 专项，可能花屏/帧率反降）')],
-    '让读写同一张纹理的绘制（画质回路）直接读原纹理而不做整图拷贝；上游 Mali-G720 上 p10 从 3→10.6fps，但也出现过反效果，Maleoon 未验证，默认关，仅在祠堂/画质回路场景慢时尝试', V_143),
+  new SettingOption('feedback_inplace', '性能', '反馈回路原地读取', 'auto',
+    [new Choice('auto', '自动（推荐，Maleoon 自动原地读取）'), new Choice('1', '强制开（原地读取）'),
+      new Choice('off', '强制关（整图拷贝，安全）')],
+    '读写同一张纹理的绘制直接读原纹理而不做整图拷贝。自动：Maleoon 955 与上游 Mali 一样自动启用（上游 Mali-G720 神祠 p10 从 3→10.6fps）；强制关回退整图拷贝。若遇花屏或帧率反降可切到“强制关”，重启游戏页生效', V_143),
   new SettingOption('frame_gen', '性能', '帧生成（实验，Huawei FrameGeneration）', '0',
     [new Choice('0', '关（默认）'), new Choice('1', '开（1 帧插帧，需 libframegeneration.so）')],
     '对照 BOTW 移植：调 HMS_FG_*_VK 在目标帧之间插 1 帧；当前为初版，深度用占位图、视角矩阵取自场景 UBO；缺库/缺符号/驱动不支持时自动回退并记 [ohos-fg] 日志；默认关，重启游戏页生效', V_143),
@@ -184,12 +194,15 @@ export const OPTIONS: SettingOption[] = [
       new Choice('2160', '4K（3840×2160，仅画质预览）'), new Choice('1080', '1080p（1920×1080）'),
       new Choice('900', '900p（1600×900）'), new Choice('720', '720p（1280×720）'), new Choice('540', '540p（960×540）')],
     '最终上屏图像的宽度（行数）：2K/4K 会先在更高分辨率合成再缩到屏幕，画面更锐但更吃 GPU；开超分时由超分放大；4K 输出需先开启顶栏「画质预览」'),
+  new SettingOption('output_scaling', '画面', '上屏缩放', 'display',
+    [new Choice('display', '显示合成器（推荐，省 GPU）'), new Choice('gpu', 'GPU 缩放（旧路径）')],
+    'display：按输出分辨率缩小交换链，由系统合成器放大到屏幕，跳过屏幕物理分辨率上的最后 GPU 缩放与 HDR 合成；10:7 屏 1080p 输出换链约 1920×1346、720p 约 1280×898。仅在输出分辨率低于屏幕原生时生效；切换后重启游戏页生效', V_143),
   new SettingOption('movie_decoder', '画面', '过场视频解码', 'auto',
     [new Choice('auto', '系统解码器（硬件优先）'), new Choice('libvpx', '内置 libvpx 软件解码')],
     '过场 WebM（VP9）默认优先用 HarmonyOS AVCodec 硬件解码，初始化失败自动回退内置 libvpx；若硬解花屏/无声可强制内置 libvpx 对照。写入 env.txt 的 LARECOMP_MOVIE_DECODER，下次启动游戏生效', V_143),
   new SettingOption('cutscenes_60', '画面', '过场 60 帧', 'off',
     [new Choice('off', '关（实时过场保持 30 帧）'), new Choice('on', '开（实时过场跟随当前帧率）')],
-    '解除实时渲染过场/事件的 30 帧限制，按当前帧率上限运行（帧率上限需高于 30）；预渲染 WebM 过场仍保持 30 fps，避免画面跑在声音前面。写入 env.txt 的 LARECOMP_CUTSCENE_FPS30（开=0，关=1），下次启动游戏生效', V_143),
+    '解除实时渲染过场/事件的 30 帧限制并最高封顶到 60 帧（世界帧率设为解锁 120 或 40/45 时，过场仍按 60 帧运行，不再随实际帧率加快/慢放；帧率上限为 30 时保持 30 帧）。预渲染 WebM 过场仍保持 30 fps，避免画面跑在声音前面。写入 env.txt 的 LARECOMP_CUTSCENE_FPS30（开=0，关=1），下次启动游戏生效', V_143),
   new SettingOption('hdr', '画面', 'HDR 输出（实验）', 'off',
     [new Choice('off', '关（SDR，默认）'), new Choice('hdr10', 'HDR10（BT.2020 + PQ）'), new Choice('vivid', 'HDR Vivid（不支持自动降 HDR10）')],
     '10-bit 交换链 + BT.2020/PQ 终屏转换 + 静态元数据；Vivid 优先用鸿蒙原生 Vivid 元数据，屏幕/驱动不支持时自动回退 SDR 并记 [hdr] 日志。切换 HDR 模式需重开游戏页；亮度曲线/参考白/峰值可在「HDR 亮度调校」中设置并热应用', V_143),
@@ -267,9 +280,10 @@ export const OPTIONS: SettingOption[] = [
 // ArkTS-only (pad/look/overlay) or live HDR tuning (ohos_hdr polls the ini mtime and re-sends HDR metadata).
 const RESTART_KEYS: Set<string> = new Set<string>([
   'fps_cap', 'render_res', 'console_mode', 'native_code', 'async_render', 'tiler_opts', 'render_pin', 'game_pin',
-  'opengtx', 'heap_file', 'ubo_direct', 'feedback_inplace', 'frame_gen', 'raytracing', 'pipe_prewarm', 'pipe_prewarm_max',
+  'opengtx', 'heap_file', 'ubo_direct', 'feedback_inplace', 'kspin_us', 'pass_split', 'chunk_submit',
+  'frame_gen', 'raytracing', 'pipe_prewarm', 'pipe_prewarm_max',
   'far_clamp', 'shadow_cascades', 'point_shadows', 'shadows', 'scale_filter', 'shader_int32',
-  'upscaler', 'sharpness', 'aa', 'aspect', 'output_res', 'movie_decoder', 'cutscenes_60', 'hdr', 'lut', 'lut_strength',
+  'upscaler', 'sharpness', 'aa', 'aspect', 'output_res', 'output_scaling', 'movie_decoder', 'cutscenes_60', 'hdr', 'lut', 'lut_strength',
   'face_buttons', 'look_speed', 'stick_deadzone', 'volume', 'game_language',
   'debug_mode', 'perf_profile', 'perf_pace',
 ]);
@@ -338,6 +352,11 @@ export class TotkSettings {
       if (v === 'xeg_ai' || v === 'harmony_ai') return 'harmony_neural';
     }
     if (key === 'aspect' && (v === 'unlocked' || v === 'expand')) return 'fill';
+    if (key === 'feedback_inplace') {
+      if (v === '0') return 'auto';  // 旧默认关 → 新自动（仅 Maleoon/Mali 自动原地读取，其他 GPU 仍关）
+      if (v === '1') return '1';
+      if (v === 'off' || v === 'auto') return v;
+    }
     if (key === 'look_speed' && (v === '0.8' || v === '1.2' || v === '1.8' || v === '2.6')) {
       return v === '0.8' ? 'low' : v === '1.8' ? 'high' : v === '2.6' ? 'max' : 'mid';
     }
@@ -534,6 +553,7 @@ export class TotkSettings {
     out.push('frame_rate = ' + this.runtimeFrameRate());
     out.push('resolution = ' + this.runtimeResolution());
     out.push('output = ' + this.runtimeOutput());
+    out.push('output_scaling = ' + (this.get('output_scaling') === 'gpu' ? 'gpu' : 'display'));
     out.push('scaling_filter = ' + this.runtimeScaleFilter());
     out.push('shader_int32 = ' + (this.get('shader_int32') === '1' ? '1' : '0'));
     out.push('volume = ' + this.runtimeVolume().toFixed(2));
@@ -573,7 +593,11 @@ export class TotkSettings {
     out.push('game_pin = ' + (this.get('game_pin') === '0' ? '0' : '1'));
     out.push('heap_file = ' + (this.get('heap_file') === '1' ? '1' : '0'));
     out.push('ubo_direct = ' + (this.get('ubo_direct') === '1' ? '1' : '0'));
-    out.push('feedback_inplace = ' + (this.get('feedback_inplace') === '1' ? '1' : '0'));
+    const fi = this.get('feedback_inplace');
+    out.push('feedback_inplace = ' + (fi === '1' ? '1' : fi === 'off' ? 'off' : 'auto'));
+    out.push('kspin_us = ' + (this.get('kspin_us') === '200' || this.get('kspin_us') === '400' ? this.get('kspin_us') : '0'));
+    out.push('pass_split = ' + (this.get('pass_split') === 'off' ? 'off' : 'auto'));
+    out.push('chunk_submit = ' + (this.get('chunk_submit') === 'off' ? 'off' : 'auto'));
     out.push('opengtx = ' + (this.get('opengtx') === '1' ? '1' : '0'));
     out.push('perf_profile = ' + (this.get('perf_profile') === '1' ? '1' : '0'));
     out.push('perf_pace = ' + (this.get('perf_pace') === '1' ? '1' : '0'));
@@ -608,7 +632,7 @@ export class TotkSettings {
     out.push('TOTK_OHOS_GYRO_FLIP=' + (this.get('gyro') === 'flip' ? '1' : '0'));
     out.push('TOTK_OHOS_LOOK_DEADZONE=' + this.runtimeDeadzone().toFixed(2));
     out.push('LARECOMP_MOVIE_DECODER=' + (this.get('movie_decoder') === 'libvpx' ? 'software' : 'hardware'));
-    // 0: real-time cutscenes follow the chosen frame rate; pre-rendered WebM movies keep their fixed 30 fps hold.
+    // 0: real-time cutscenes capped at 60 fps (world rate unchanged); pre-rendered WebM movies keep their fixed 30 fps hold.
     out.push('LARECOMP_CUTSCENE_FPS30=' + (this.get('cutscenes_60') === 'on' ? '0' : '1'));
     return out;
   }

@@ -158,7 +158,30 @@ def main():
     }'''
             if old not in raw:
                 raise RuntimeError("shaders.c present.frag pattern not found (upstream changed?)")
-            p.write_text(raw.replace(old, new, 1), encoding="utf-8", errors="surrogateescape")
+            raw = raw.replace(old, new, 1)
+            # OHOS perf: fuse Video > Color into the fast FXAA pass. b = (saturation, contrast, 1/brightness);
+            # post_process only sets b when both FXAA and color grading are requested (and no LUT is active).
+            fx_a_old = r'''               "layout(push_constant) uniform P { highp vec4 a; highp vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float lu(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"'''
+            fx_a_new = r'''               "layout(push_constant) uniform P { highp vec4 a; highp vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float lu(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+               "vec3 grade(vec3 c) { float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); vec3 x = mix(vec3(l), c, pc.b.x); x = (x - 0.5) * pc.b.y + 0.5; return pow(clamp(x, 0.0, 1.0), vec3(pc.b.z)); }\n"'''
+            fx_b_old = r'''               "  if (range < max(0.0625, mx * 0.125)) { o = vec4(cM, 1.0); return; }\n"'''
+            fx_b_new = r'''               "  if (range < max(0.0625, mx * 0.125)) { o = vec4(grade(cM), 1.0); return; }\n"'''
+            fx_c_old = r'''               "  o = vec4(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0))), 1.0);\n"
+               "}\n";
+    }
+    if (!strcmp(name, "fxaa.frag")) {'''
+            fx_c_new = r'''               "  o = vec4(grade(at(uv + (isH ? vec2(0.0, stepLen * f) : vec2(stepLen * f, 0.0)))), 1.0);\n"
+               "}\n";
+    }
+    if (!strcmp(name, "fxaa.frag")) {'''
+            if fx_a_old not in raw or fx_b_old not in raw or fx_c_old not in raw:
+                raise RuntimeError("shaders.c fast fxaa.frag pattern not found (upstream changed?)")
+            raw = raw.replace(fx_a_old, fx_a_new, 1).replace(fx_b_old, fx_b_new, 1).replace(fx_c_old, fx_c_new, 1)
+            p.write_text(raw, encoding="utf-8", errors="surrogateescape")
             changed += 1
             continue
         raw = p.read_text(encoding="utf-8", errors="surrogateescape")

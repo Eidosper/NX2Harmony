@@ -206,6 +206,10 @@ uint64_t vk_frame_counter(void);
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)
 VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear, copy, present)
 
+// ---- VRS config (exec.c): 0 off, 2 = 2x2. Reads botwrecomp_launcher.ini "vrs" (off/2x2) and LARECOMP_VRS
+// (diagnostic; only off/2x2 accepted, legacy 4x4/1x2/2x1 collapse to off).
+int vk_vrs_config_rate(void);
+
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 #if defined(__ANDROID__) || defined(__OHOS__)

@@ -63,6 +63,10 @@ typedef struct {
 // varying the shader multiplies by w and then by 1 / w read as it is; VSTRIM the vertex outputs the fragment shader
 // doesn't read become plain variables (maxwell_trim_outputs; the renderer calls it).
 enum { MW_PERF_NMINMAX = 1, MW_PERF_IPA = 2, MW_PERF_VSTRIM = 4 };
+// G2 shader micro-cleanups (LARECOMP_G2, fragment GLSL mostly): TSIZE hoists repeated tsizeN(0) into locals; CFOLD
+// folds uintBitsToFloat(0x...) constants and identity bitcast pairs; NOTINT drops the per-draw tint footer when the
+// game does not need it (diagnostic quality variant).
+enum { MW_PERF_TSIZE = 0x08, MW_PERF_CFOLD = 0x10, MW_PERF_NOTINT = 0x20 };
 // RT-P1: geometric capture variant (OHOS ray tracing). Uses the top bit of perf so ShaderKey stays the same size and
 // ordinary shader/cache keys are unchanged (a capture key never collides with a normal key).
 enum { MW_PERF_RT_CAPTURE = 0x80 };

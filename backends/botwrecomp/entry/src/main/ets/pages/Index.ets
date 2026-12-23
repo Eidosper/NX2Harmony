@@ -27,6 +27,19 @@ class TabItem {
   constructor(key: string, label: string, badgeName: string) { this.key = key; this.label = label; this.badgeName = badgeName; }
 }
 
+class DataFileRow {
+  path: string;
+  size: number;
+  sizeText: string;
+  bytesText: string;
+  constructor(path: string, size: number, sizeText: string, bytesText: string) {
+    this.path = path;
+    this.size = size;
+    this.sizeText = sizeText;
+    this.bytesText = bytesText;
+  }
+}
+
 const TABS: TabItem[] = [new TabItem('settings', '设置', 'settings'), new TabItem('saves', '存档', 'save'),
   new TabItem('about', '关于', 'info')];
 
@@ -51,6 +64,11 @@ struct Index {
   @State saveSlots: number = 0;
   @State glow: number = 0.25;     // the start button's breathing light
   @State directStart: boolean = false;   // 直接进入游戏: next cold launches skip the launcher
+  @State dataDialogOpen: boolean = false;
+  @State dataDialogRoot: string = '';
+  @State dataDialogSummary: string = '';
+  @State dataDialogError: string = '';
+  @State dataDialogRows: DataFileRow[] = [];
   private targetGame: boolean = false;
   private autoStartPending: boolean = false;
 
@@ -150,6 +168,115 @@ struct Index {
     }
   }
 
+  private fmtDataSize(n: number): string {
+    if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  private fmtBytesExact(n: number): string {
+    const s = String(n);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 === 0) out += ',';
+      out += s.charAt(i);
+    }
+    return out;
+  }
+
+  // The game-data card opens this list: every file under the app's files/ root, largest first, with exact bytes.
+  private openDataFiles(): void {
+    const filesDir = this.context().filesDir;
+    this.dataDialogRoot = filesDir;
+    this.dataDialogError = '';
+    const all: DataFileRow[] = [];
+    let total = 0;
+    try {
+      if (fs.accessSync(filesDir)) {
+        const rels: string[] = fs.listFileSync(filesDir, { recursion: true });
+        for (const raw of rels) {
+          const rel = raw.startsWith('/') ? raw.substring(1) : raw;
+          const full = filesDir + '/' + rel;
+          try {
+            const st = fs.statSync(full);
+            if (st.isDirectory()) continue;
+            const size = st.size;
+            total += size;
+            all.push(new DataFileRow('files/' + rel, size, this.fmtDataSize(size), this.fmtBytesExact(size)));
+          } catch (e) {
+            // A file that vanished between listing and stat is skipped; the rest of the list is still useful.
+          }
+        }
+      }
+    } catch (e) {
+      this.dataDialogError = '读取 files 目录失败：' + String(e);
+    }
+    all.sort((a: DataFileRow, b: DataFileRow) => {
+      if (a.size !== b.size) return b.size - a.size;
+      return a.path < b.path ? -1 : (a.path > b.path ? 1 : 0);
+    });
+    const limit = 400;
+    const shown = all.length > limit ? all.slice(0, limit) : all;
+    this.dataDialogRows = shown;
+    this.dataDialogSummary = 'files/ · ' + all.length + ' 个文件 · 共 ' + this.fmtDataSize(total) +
+      ' (' + this.fmtBytesExact(total) + ' B)' +
+      (all.length > limit ? ' · 仅显示最大的 ' + limit + ' 个' : '');
+    this.dataDialogOpen = true;
+  }
+
+  @Builder
+  private dataFileDialog() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column().width('100%').height('100%').backgroundColor('#B8000000')
+        .onClick(() => { this.dataDialogOpen = false; })
+      Column() {
+        Row() {
+          Image(badge('data')).width(26).height(26).margin({ right: 9 })
+          Column() {
+            Text('应用 files 详细列表').fontSize(16).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
+            Text(this.dataDialogSummary).fontSize(11).fontColor(Ui.text2).margin({ top: 3 })
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Text('关闭').fontSize(13).fontWeight(FontWeight.Bold).fontColor(GameProfile.accent)
+            .padding({ left: 13, right: 13, top: 7, bottom: 7 })
+            .borderRadius(9).backgroundColor(alpha(GameProfile.accent, 0.15))
+            .border({ width: 1, color: alpha(GameProfile.accent, 0.55) })
+            .onClick(() => { this.dataDialogOpen = false; })
+        }.width('100%').alignItems(VerticalAlign.Center)
+        Text('根目录：' + this.dataDialogRoot).fontSize(10).fontColor(Ui.text3)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%').margin({ top: 6, bottom: 8 })
+        if (this.dataDialogError.length > 0) {
+          Text(this.dataDialogError).fontSize(12).fontColor(Ui.bad).width('100%').padding({ top: 16, bottom: 16 })
+        } else if (this.dataDialogRows.length === 0) {
+          Text('files 目录里还没有文件').fontSize(12).fontColor(Ui.text3).width('100%').padding({ top: 16, bottom: 16 })
+        } else {
+          Scroll() {
+            Column() {
+              ForEach(this.dataDialogRows, (r: DataFileRow) => {
+                Row() {
+                  Text(r.path).fontSize(11).fontColor(Ui.text).layoutWeight(1)
+                  Column() {
+                    Text(r.sizeText).fontSize(12).fontWeight(FontWeight.Bold).fontColor(Ui.text)
+                    if (r.size >= 1024) {
+                      Text(r.bytesText + ' B').fontSize(9).fontColor(Ui.text3).margin({ top: 2 })
+                    }
+                  }.alignItems(HorizontalAlign.End).margin({ left: 10 })
+                }.width('100%').alignItems(VerticalAlign.Top)
+                  .padding({ top: 7, bottom: 7 }).border({ width: { bottom: 1 }, color: Ui.line })
+              }, (r: DataFileRow) => r.path)
+            }.width('100%').alignItems(HorizontalAlign.Start)
+          }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.Top).edgeEffect(EdgeEffect.Spring)
+        }
+      }
+      .width('84%').height('84%')
+      .padding({ left: 16, right: 16, top: 13, bottom: 10 })
+      .borderRadius({ topLeft: 18, bottomRight: 18, topRight: 8, bottomLeft: 8 })
+      .backgroundColor(Ui.card).border({ width: 1, color: Ui.line })
+      .shadow({ radius: 34, color: '#CC000000', offsetY: 8 })
+      .onClick(() => {})
+    }.width('100%').height('100%')
+  }
+
   private saveSettings(): boolean {
     try {
       this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide());
@@ -221,8 +348,12 @@ struct Index {
   @Builder
   private chips() {
     Row({ space: 8 }) {
-      StatusChip({ badgeName: 'data', label: '游戏数据', value: this.dataSize >= 0 ? formatBytes(this.dataSize) : '未推送',
-        note: this.dlcInfo, state: this.dataSize >= 0 ? 0 : 2 }).layoutWeight(1)
+      Column() {
+        StatusChip({ badgeName: 'data', label: '游戏数据', value: this.dataSize >= 0 ? formatBytes(this.dataSize) : '未推送',
+          note: this.dlcInfo + ' · 点击查看', state: this.dataSize >= 0 ? 0 : 2 }).width('100%')
+      }
+      .layoutWeight(1)
+      .onClick(() => { this.openDataFiles(); })
       Column() {
         StatusChip({ badgeName: 'shader', label: '管线种子',
           value: (this.seedCount > 0 || this.seedRtCount > 0)
@@ -406,6 +537,9 @@ struct Index {
         }.width('40%').height('100%')
         this.page()
       }.width('100%').height('100%').padding({ left: 36, right: 36, top: 22, bottom: 18 })
+      if (this.dataDialogOpen) {
+        this.dataFileDialog()
+      }
     }
     .width('100%')
     .height('100%')

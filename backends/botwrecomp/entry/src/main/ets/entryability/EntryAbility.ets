@@ -2,6 +2,7 @@ import { abilityAccessCtrl, UIAbility, Want, AbilityConstant } from '@kit.Abilit
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { i18n } from '@kit.LocalizationKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { inputMethod } from '@kit.IMEKit';
 import pointer from '@ohos.multimodalInput.pointer';
 import sdl from 'libSDL3.so';
@@ -63,6 +64,15 @@ export default class EntryAbility extends UIAbility {
       hilog.error(0x4D47, 'NGGame', 'provideArkTSObjects failed: %{public}s', String(e));
     }
     const filesDir = this.context.filesDir;
+    // Make the two data directories early so a fresh install's sandbox can receive pushed game data.
+    try {
+      const extracted = filesDir + '/extracted/exefs';
+      const gameData = filesDir + '/game-botw';
+      if (!fs.accessSync(extracted)) fs.mkdirSync(extracted, true);
+      if (!fs.accessSync(gameData)) fs.mkdirSync(gameData, true);
+    } catch (e) {
+      hilog.error(0x4D47, 'NGGame', 'data directories: %{public}s', String(e));
+    }
     botw.setDisplayMaxHz(screenMaxRefreshHz());
     logDisplayRefresh('entry-onCreate');
     logDisplayHdr('entry-onCreate');

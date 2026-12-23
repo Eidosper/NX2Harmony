@@ -189,6 +189,9 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('antialias', '画质', '抗锯齿', 'smaa',
     [new Choice('smaa', 'SMAA'), new Choice('fxaa', 'FXAA'), new Choice('off', '关')],
     'SMAA 边缘更干净；FXAA 更省；关闭最省但闪烁更明显'),
+  new SettingOption('vrs', '画质', '可变着色率（VRS）', 'off',
+    [new Choice('off', '关（默认）'), new Choice('2x2', '2×2（仅主场景 G-buffer，需重启）')],
+    '仅作用于主场景 G-buffer 的片段着色：2×2 按 1/4 像素率着色（1080p 下等效 540p），可把 GPU 压制约 1–2ms；输出、UI 与后处理不受影响。默认关；修改后需重启游戏。旧 4×4 / 1×2 / 2×1 档位已移除'),
   new SettingOption('raytracing', '画质', '光线追踪（实验 · RTAO + 阴影）', 'off',
     [new Choice('off', '关（默认）'), new Choice('on', '开（实验 RTAO + RT 阴影，需重启游戏）')],
     '默认关。可在右侧顶栏「RayTrace」快捷开关直接切换：关掉会立即停用当前运行的 RT（下一帧生效，性能浮窗同步显示 OFF），重新开启则统一走「应用并重启游戏」以重建 RT 管线与 RT 种子命名空间。开启后运行时在场景 G-buffer 阶段捕获网格并每帧重建 BLAS/TLAS，调用 XEngine 光追 VisibleMask 生成 RTAO 与 RT 阴影，再合成回 3D 场景；设备不支持 Vulkan 光追或 XEG_rt_shadow_ao 时保持关闭；实验性，帧率可能明显下降'),
@@ -334,6 +337,7 @@ const RESTART_KEYS: Set<string> = new Set<string>([
   'core_turns',         // thread locks set during core init
   'cpu_affinity',       // affinity/QoS profile is applied when host threads start; restart required
   'frame_gen',          // HarmonyOS frame generation pipeline is attached at startup (stage two)
+  'vrs',                // VK_KHR_fragment_shading_rate enable + static rate read once at device/pass creation; restart required
   'shader_int32',       // shader translation flag; pipelines already compiled with the old value
   'anisotropy',         // Vulkan samplers are created lazily and cached; the override applies to samplers made after a restart
   'texture_lod',        // sampler mipLodBias is baked into the cached VkSampler at creation; restart required
@@ -367,7 +371,7 @@ export function settingNeedsRestart(key: string): boolean {
 // their previous profile exactly; without a snapshot it falls back to the old safe profile.
 const QP_BACKUP_KEY: string = '_qp_backup';
 const QP_BACKUP_KEYS: string[] = [
-  'resolution', 'dynamic_res', 'output', 'supersample', 'anisotropy', 'texture_lod', 'antialias',
+  'resolution', 'dynamic_res', 'output', 'supersample', 'anisotropy', 'texture_lod', 'antialias', 'vrs',
   'shadows', 'bloom', 'depth_of_field', 'ambient_occlusion', 'local_lights', 'light_shafts',
   'sharpness', 'upscaler', 'raytracing', 'frame_gen', 'hdr',
 ];
@@ -677,6 +681,7 @@ export class BotwSettings {
       'resolution_dynamic = ' + this.yn('dynamic_res'),
       'output_height = ' + (out === 'auto' ? '0' : out === 'half' ? '-1' : out),
       'quality_preview = ' + this.yn('quality_preview'),
+      'vrs = ' + this.get('vrs'),
       'supersample = ' + this.get('supersample'),
       'touch_layout = ' + this.get('touch_layout'),
       'look_mode = ' + this.get('look_mode'),
@@ -709,6 +714,7 @@ export class BotwSettings {
   // capability is enforced; runtime options stay as chosen and the runtime itself also force-falls-back.
   private clampToDeviceCaps(dir: string): string {
     const msgs: string[] = [];
+    if (this.get('vrs') !== 'off' && this.get('vrs') !== '2x2') this.set('vrs', 'off');
     if (this.get('quality_preview') !== 'on') {
       const hadHigh = this.get('resolution') === '2160' || this.get('output') === '2160' ||
         this.get('supersample') !== '100' || this.get('anisotropy') !== 'off' || this.get('texture_lod') !== 'default';

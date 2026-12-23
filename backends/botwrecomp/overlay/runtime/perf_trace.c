@@ -400,4 +400,22 @@ void perf_trace_tick(uint64_t frame) {
         proc_cpu_pct, rss_kb >= 0 ? rss_kb / 1024.0 : -1, avail_kb >= 0 ? avail_kb / 1024.0 : -1,
         swap_free_kb >= 0 ? swap_free_kb / 1024.0 : -1,
         PT.present_interval_ema_ns > 0 ? PT.present_interval_ema_ns / 1e6 : -1.0);
+
+    // PGO profile flush hook (Batch 11): an instrumented build dumps its profile once, ~85s into the run, so a
+    // force-stopped app still leaves a usable .profraw. In normal builds the weak symbol is absent (no-op).
+    static int pgo_dump = -1, pgo_done;
+    static uint64_t pgo_t0;
+    if (pgo_dump < 0) {
+        const char *e = getenv("LARECOMP_PGO_DUMP");
+        pgo_dump = e && *e && atoi(e) != 0;
+    }
+    if (!pgo_t0) pgo_t0 = now;
+    if (pgo_dump && !pgo_done && now - pgo_t0 >= 85000000000ull) {
+        pgo_done = 1;
+        extern int __llvm_profile_write_file(void) __attribute__((weak));
+        if (__llvm_profile_write_file) {
+            int pry = __llvm_profile_write_file();
+            LOG("[pgo] profile written rc=%d after %.1fs\n", pry, (now - pgo_t0) / 1e9);
+        }
+    }
 }

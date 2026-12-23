@@ -8,7 +8,7 @@
 #   -OptLevel    optimization flag; default -O2, pass -O3 for the O3 A/B build
 #   -StubShaders link work/botwrecomp-ohos/stubs/shaders_stub.c instead of the real runtime/nvn/vulkan/shaders.c
 #                (+ prepared/botwrecomp/ohos-deps/lib/libshaderc_shared.so from shaderc v2026.3)
-param([switch]$NoStage, [int]$Jobs = 0, [switch]$DebugBuild, [ValidateSet('-O2','-O3','-Os')][string]$OptLevel = '-O2', [switch]$StubShaders)
+param([switch]$NoStage, [int]$Jobs = 0, [switch]$DebugBuild, [ValidateSet('-O2','-O3','-Os')][string]$OptLevel = '-O2', [switch]$StubShaders, [switch]$Lto, [switch]$PgoGen, [string]$PgoUse = '', [switch]$NoFramePointer)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $repo = (Resolve-Path "$here\..\..\..").Path
@@ -81,7 +81,12 @@ $incdirs = @("-I$compat", "-I$stage\runtime", "-I$stage\runtime\nvn", "-I$stage\
 $defs = @('-DVK_NO_PROTOTYPES', '-DIMGUI_IMPL_VULKAN_USE_VOLK', '-DVMA_STATIC_VULKAN_FUNCTIONS=0', '-DVMA_DYNAMIC_VULKAN_FUNCTIONS=1',
     '-DLARECOMP_NO_FFMPEG', "-DGAMELIB_ID=`"$gamelibId`"")
 $opt = if ($DebugBuild) { @('-O0', '-g') } else { @($OptLevel, '-g') }
-$common = @('--target=aarch64-linux-ohos', "--sysroot=$sysroot") + $opt + @('-fPIC', '-fno-strict-aliasing', '-fno-omit-frame-pointer',
+$ltoFlags = @(if ($Lto) { '-flto=thin' })
+$pgoFlags = @()
+if ($PgoGen) { $pgoFlags = @('-fprofile-instr-generate=/data/storage/el2/base/haps/entry/files/botwrecomp_%p_%m.profraw') }
+elseif ($PgoUse) { $pgoFlags = @("-fprofile-instr-use=$PgoUse") }
+$fpFlag = if ($NoFramePointer) { '-fomit-frame-pointer' } else { '-fno-omit-frame-pointer' }
+$common = @('--target=aarch64-linux-ohos', "--sysroot=$sysroot") + $opt + $ltoFlags + $pgoFlags + @('-fPIC', '-fno-strict-aliasing', $fpFlag,
     '-Wno-unused-function', '-Wno-format', '-Wno-int-conversion', '-Wno-incompatible-function-pointer-types',
     '-Wno-implicit-function-declaration', '-Wno-pointer-sign', '-Wno-deprecated-declarations', ('-ffile-prefix-map=' + ($repo -replace '\\', '/') + '/=nx2h/'))
 
@@ -165,8 +170,12 @@ $libs = @(('-L' + ($sdl -replace '\\', '/') + '/lib'), '-lSDL3', '-lhilog_ndk.z'
     '-lnative_window')
 if (-not $StubShaders) { $libs = @(('-L' + ($deps -replace '\\', '/') + '/lib'), '-lshaderc_shared') + $libs }
 $outSo = "$work\libmain.so"
-& $clang --target=aarch64-linux-ohos "--sysroot=$sysroot" -shared -fuse-ld=lld '-Wl,-soname,libmain.so' `
-    '-Wl,-z,nostart-stop-gc' '-Wl,--no-undefined' "@$($rsp -replace '\\', '/')" @libs -o $outSo
-if ($LASTEXITCODE) { throw 'link libmain.so failed' }
+$linkArgs = @('--target=aarch64-linux-ohos', "--sysroot=$sysroot") + $ltoFlags + $pgoFlags + @('-shared', '-fuse-ld=lld', '-Wl,-soname,libmain.so',
+    '-Wl,-z,nostart-stop-gc', '-Wl,--no-undefined', "@$($rsp -replace '\\', '/')") + $libs + @('-o', $outSo)
+$linkOut = & $clang @linkArgs 2>&1
+if ($LASTEXITCODE) {
+    $linkOut | Select-Object -Last 12 | ForEach-Object { Write-Host "[link] $_" }
+    throw "link libmain.so failed (exit $LASTEXITCODE)"
+}
 & $readelf -d $outSo | Select-String 'NEEDED|SONAME' | ForEach-Object { $_.Line.Trim() }
 "built $outSo ($((Get-Item $outSo).Length) bytes, $(($c.Count + $cxx.Count + 2)) objects, $(if ($StubShaders) { 'stub shaders' } else { 'real shaderc' }))"

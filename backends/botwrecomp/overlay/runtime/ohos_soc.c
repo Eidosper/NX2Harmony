@@ -146,7 +146,9 @@ static bool ini_get(const char *path, const char *key, char *out, size_t cap) {
 }
 
 static void read_profile(void) {
-    snprintf(g.profile, sizeof g.profile, "off");
+    // Baseline build: QoS interactive is on by default (measured ~0.5-1.3ms lower render_cpu). Environment wins
+    // (BOTW_CPU_AFFINITY=off disables); a launcher.ini profile other than "off" overrides the default.
+    snprintf(g.profile, sizeof g.profile, "qos");
     const char *e = getenv("BOTW_CPU_AFFINITY");
     if (e && *e && profile_valid(e)) {
         snprintf(g.profile, sizeof g.profile, "%s", e);
@@ -156,7 +158,7 @@ static void read_profile(void) {
     const char *root = getenv("LARECOMP_DATA_ROOT");
     if (root && *root) snprintf(path, sizeof path, "%s/botwrecomp_launcher.ini", root);
     else snprintf(path, sizeof path, "botwrecomp_launcher.ini");
-    if (ini_get(path, "cpu_affinity", v, sizeof v) && profile_valid(v))
+    if (ini_get(path, "cpu_affinity", v, sizeof v) && profile_valid(v) && strcmp(v, "off") != 0)
         snprintf(g.profile, sizeof g.profile, "%s", v);
 }
 

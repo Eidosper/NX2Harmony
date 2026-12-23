@@ -2864,6 +2864,95 @@ static bool structure(Ctx *c, const uint64_t *code, size_t end, const uint8_t *l
     return ok;
 }
 
+// G2 micro-cleanups (MW_PERF_TSIZE / MW_PERF_CFOLD): textual passes over the generated GLSL. Deliberately simple
+// and conservative: they only touch exact idioms the translator itself emits, and any unrecognised shape is left alone.
+static char *g2_hoist_tsize(const char *src) {
+    const char *m = strstr(src, "void main() {");
+    if (!m) return NULL;
+    const char *bs = m + strlen("void main() {");
+    const char *end = strrchr(bs, '}');
+    if (!end || end <= bs) return NULL;
+    int cnt[64] = {0};
+    for (int slot = 0; slot < 64; slot++) {
+        char pat[32];
+        int n = snprintf(pat, sizeof pat, "tsize%d(0)", slot);
+        for (const char *q = bs; (q = strstr(q, pat)) && q + n <= end; q += n) cnt[slot]++;
+    }
+    char decl[2304];
+    int dl = 0;
+    for (int slot = 0; slot < 64; slot++)
+        if (cnt[slot] >= 2)
+            dl += snprintf(decl + dl, sizeof decl - (size_t)dl, "  ivec3 g2_ts%d = tsize%d(0);\n", slot, slot);
+    if (!dl) return NULL;
+    size_t cap = strlen(src) + (size_t)dl + 16, w = 0;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    memcpy(out + w, src, (size_t)(bs - src)); w += (size_t)(bs - src);
+    memcpy(out + w, decl, (size_t)dl); w += (size_t)dl;
+    const char *p = bs;
+    while (p < end) {
+        const char *best = NULL;
+        int bestSlot = -1, bestLen = 0;
+        for (int slot = 0; slot < 64; slot++) {
+            if (cnt[slot] < 2) continue;
+            char pat[32];
+            int n = snprintf(pat, sizeof pat, "tsize%d(0)", slot);
+            const char *q = strstr(p, pat);
+            if (q && q + n <= end && (!best || q < best)) best = q, bestSlot = slot, bestLen = n;
+        }
+        if (!best) break;
+        memcpy(out + w, p, (size_t)(best - p)); w += (size_t)(best - p);
+        w += (size_t)snprintf(out + w, cap - w, "g2_ts%d", bestSlot);
+        p = best + bestLen;
+    }
+    memcpy(out + w, p, strlen(p) + 1);
+    return out;
+}
+static void g2_cfold(char *s) {
+    char *r = s, *w = s;
+    static const char *pats[] = {"floatBitsToUint(uintBitsToFloat(", "uintBitsToFloat(floatBitsToUint(",
+                                 "as_u(as_f(", "as_f(as_u("};
+    while (*r) {
+        bool did = false;
+        if (!strncmp(r, "uintBitsToFloat(0x", 18)) {
+            const char *h = r + 18;
+            int nh = 0;
+            while (nh < 8 && ((h[nh] >= '0' && h[nh] <= '9') || (h[nh] >= 'a' && h[nh] <= 'f') || (h[nh] >= 'A' && h[nh] <= 'F'))) nh++;
+            const char *q = h + nh;
+            if (nh == 8 && (*q == 'u' || *q == 'U')) q++;
+            if (nh == 8 && *q == ')') {
+                uint32_t u = (uint32_t)strtoul(r + 18, NULL, 16);
+                if ((u & 0x7f800000u) != 0x7f800000u) {  // finite; NaN/Inf stay as bitcasts
+                    union { uint32_t u; float f; } v = {.u = u};
+                    char lit[48];
+                    snprintf(lit, sizeof lit, "%.9g", (double)v.f);
+                    if (!strpbrk(lit, ".eE")) strcat(lit, ".0");
+                    size_t ll = strlen(lit);
+                    memcpy(w, lit, ll); w += ll;
+                    r = q + 1;
+                    did = true;
+                }
+            }
+        }
+        if (!did) {
+            for (unsigned pi = 0; pi < sizeof pats / sizeof pats[0]; pi++) {
+                size_t pl = strlen(pats[pi]);
+                if (strncmp(r, pats[pi], pl)) continue;
+                const char *id = r + pl, *q = id;
+                while ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_') q++;
+                if (q > id && q[0] == ')' && q[1] == ')') {
+                    memmove(w, id, (size_t)(q - id)); w += (size_t)(q - id);
+                    r = q + 2;
+                    did = true;
+                    break;
+                }
+            }
+        }
+        if (!did) *w++ = *r++;
+    }
+    *w = 0;
+}
+
 static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     ShaderInfo *info = c->info;
     const ShaderKey *key = c->key;
@@ -2977,7 +3066,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
            key && key->flip_x ? 66 : 65);  // ([65]: mirror mode's render target width)
         info->uses_rscale = true;
     }
-    bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
+    bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0) &&
+                !(key && (key->perf & MW_PERF_NOTINT));
     if (tint) {
         sp(&s, "layout(std140, set = %d, binding = 19) uniform Tint { vec4 ltint[2]; };\n", set);
         info->uses_tint = true;
@@ -3203,6 +3293,13 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     sp(&s, "}\n");
     info->msl = glsl_with_prelude(s.buf);  // (only the helpers it calls)
+    if (info->msl && key) {
+        if (stage == STAGE_FRAGMENT && (key->perf & MW_PERF_TSIZE)) {
+            char *h = g2_hoist_tsize(info->msl);
+            if (h) { free(info->msl); info->msl = h; }
+        }
+        if (key->perf & MW_PERF_CFOLD) g2_cfold(info->msl);
+    }
     info->attr_mask = c->in_attr_mask;
     info->out_mask = stage == STAGE_FRAGMENT ? c->omap_target : c->out_attr_mask;
     free(c->body.buf);
@@ -3450,7 +3547,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     }
     // Runtime highlight (e.g. golden unchecked pots): fragment shaders writing a float color target 0 get a
     // per-draw tint, float4 [0] = colour.rgb + strength, [1] = added glow.rgb (strength 0 = untouched).
-    bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
+    bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0) &&
+                !(key && (key->perf & MW_PERF_NOTINT));
     if (tint) {
         sp(&args, ", constant float4 *ltint [[buffer(19)]]");
         info->uses_tint = true;

@@ -70,6 +70,21 @@ extern "C" void perf_overlay_tap(void) {
     perf_tap_until_ns = SDL_GetTicksNS() + PERF_TAP_OPAQUE_NS;
 }
 
+// In-game test identity: LARECOMP_TEST_ID (#006) + LARECOMP_TEST_CODE (G1-IPA), set per variant by the test script.
+// Shown in the performance window header (detail) and as the first chip (compact), so every screenshot/log identifies the test.
+static const char *perf_test_tag(void) {
+    static int done;
+    static char tag[64];
+    if (!done) {
+        done = 1;
+        const char *id = getenv("LARECOMP_TEST_ID"), *code = getenv("LARECOMP_TEST_CODE");
+        if (id && *id && code && *code) snprintf(tag, sizeof tag, "#%s %s", id, code);
+        else if (code && *code) snprintf(tag, sizeof tag, "%s", code);
+        else if (id && *id) snprintf(tag, sizeof tag, "#%s", id);
+    }
+    return tag;
+}
+
 static void place_top(ImVec2 display, ImVec2 size, float margin) {  // 横向置顶：顶部居中，不跟随拖动位置
     ImVec2 p((display.x - size.x) * 0.5f, margin);
     p.x = fminf(fmaxf(p.x, 0), fmaxf(display.x - size.x, 0));
@@ -385,28 +400,31 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     uint32_t hdr_col = ohos_hdr_should_encode() ? 0xFF8DFF9C : (ohos_hdr_requested_mode() != 0 ? 0xFFFF9F43 : 0xFF92A5BC);
     bool custom = drv[0] != 0;
     float bw = custom ? fmaxf(56, text_w(drv, 9) + 12) : 0;
+    const char *ttag = perf_test_tag();
+    float tw = ttag[0] ? fmaxf(text_w(ttag, 13), text_w("#000 G1-IPA-VS", 13)) : 0;
 
     float W, H;
     if (!detail) {
         float cx = 14;
+        if (tw > 0) cx += tw;
         int shown_items = 0;
         for (int i = 0; i < 8; i++) {
             cw[i] = 0;
             if (!cs[i][0]) continue;
             if (cbit[i] >= 0 && !(items & cbit[i])) continue;
             cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
-            cx += cw[i] + (shown_items ? CGAP : 0);
+            cx += cw[i] + ((shown_items || tw > 0) ? CGAP : 0);
             shown_items++;
         }
         bool show_hdr_tag = hdr_tag && hdr_tag[0];
-        if (shown_items && (show_hdr_tag || custom)) cx += CGAP;
+        if ((shown_items || tw > 0) && (show_hdr_tag || custom)) cx += CGAP;
         if (show_hdr_tag) {
             cx += text_w(hdr_tag, 13);
             if (custom) cx += CGAP;
         }
         if (custom) cx += bw;
         cx += 14;
-        if (!shown_items && !custom && !show_hdr_tag) {  // (the simple line with nothing on it)
+        if (!shown_items && !custom && !show_hdr_tag && tw <= 0) {  // (the simple line with nothing on it)
             g_perf_rect[2] = g_perf_rect[3] = 0;
             return;
         }
@@ -432,6 +450,11 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     if (!detail) {
         float x = 14;
         bool first = true;
+        if (tw > 0) {
+            text(ttag, x, 22, 13, 0xFFFFE08A);
+            x += tw + CGAP;
+            first = false;
+        }
         for (int i = 0; i < 8; i++) {
             if (!cs[i][0]) continue;
             if (cbit[i] >= 0 && !(items & cbit[i])) continue;
@@ -448,8 +471,9 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         }
         if (custom) badge(drv, x - 2, 6, bw, 0xFF4A2A12, 0xFFFF9F43);
     } else {
-        // 左区：标题 / GPU / 当下分辨率 / HDR 状态
-        text("BOTW / MONITOR", 14, 16, 9, 0xFF92A5BC);
+        // 左区：标题 / GPU / 当下分辨率 / HDR 状态（有测试编号时用高亮测试标签替代标题）
+        if (ttag[0]) text_fit(ttag, 14, 16, 10, 0xFFFFE08A, 152);
+        else text("BOTW / MONITOR", 14, 16, 9, 0xFF92A5BC);
         if (custom) badge(drv, 206 - bw, 6, bw, 0xFF4A2A12, 0xFFFF9F43);
         else {
             float pw = fmaxf(34, text_w(brand, 8) + 10);

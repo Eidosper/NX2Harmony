@@ -741,12 +741,11 @@ static void create_device(void) {
     if (hdr_use_meta) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     if (hdr_use_vivid) ext[n_ext++] = VK_HUAWEI_HDR_VIVID_EXTENSION_NAME;
     {
-        const char *ve = getenv("LARECOMP_VRS");
-        bool want = ve && *ve && strcmp(ve, "0") != 0 && strcasecmp(ve, "off") != 0;
+        bool want = vk_vrs_config_rate() == 2;
         bool have = has_ext(ep, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
         g_vk.vrs = want && have;
         if (want)
-            LOG("[vrs] LARECOMP_VRS=%s: VK_KHR_fragment_shading_rate %s\n", ve, have ? "listed" : "missing");
+            LOG("[vrs] 2x2 requested: VK_KHR_fragment_shading_rate %s\n", have ? "listed" : "missing");
         if (g_vk.vrs) ext[n_ext++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
     }
     {   // G-buffer pass pruning: LOAD_OP_DONT_CARE + STORE_OP_NONE for colour slots a pass never writes.
@@ -930,7 +929,7 @@ static void create_device(void) {
     }
 #endif
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
-    if (getenv("LARECOMP_VRS") && *getenv("LARECOMP_VRS")) {
+    if (vk_vrs_config_rate() == 2) {
         bool pipe = vrs_have.pipelineFragmentShadingRate != VK_FALSE;
         bool att = vrs_have.attachmentFragmentShadingRate != VK_FALSE;
         g_vk.vrs = g_vk.vrs && pipe;
@@ -2225,7 +2224,13 @@ void vk_frame_end(const char *shot_path) {
 #if defined(__ANDROID__) || defined(__OHOS__)
     WdMark wd_mark = vk_wd_enter(WD_R_QUEUE_PRESENT, present_id);  // (freeze watchdog)
 #endif
-    VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
+    VkResult r;
+    {
+        extern pthread_mutex_t g_vk_queue_m;
+        pthread_mutex_lock(&g_vk_queue_m);
+        r = vkQueuePresentKHR(g_vk.queue, &pi);
+        pthread_mutex_unlock(&g_vk_queue_m);
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (s) {
         s->returned = plat_now_ns();
@@ -2923,7 +2928,7 @@ static void vk_dyn_render_note_start(bool supported, bool auto_on, bool active) 
 bool vk_dyn_render_supported(void) { return g_dyn_render_supported; }
 bool vk_dyn_render_auto(void) { return g_dyn_render_auto; }
 bool vk_dyn_render_at_start(void) { return g_dyn_render_at_start; }
-static char g_driver_env_at_start[256];  // (the same for the driver's switches, g_settings.driver_env)
+static char g_driver_env_at_start[768];  // (the same for the driver's switches, g_settings.driver_env)
 const char *vk_driver_env_at_start(void) { return g_driver_env_at_start; }
 const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 #endif
